@@ -135,15 +135,47 @@ class TestWatcher(unittest.TestCase):
 
             w = Watcher(cfg, [repo], gh, driver, dispatch, state_dir=state, now_fn=lambda: 100.0)
 
+            # Initial attempt + 2 retries = 3 failing runs, then pauses on 4th
             for _ in range(3):
                 with self.assertRaises(RuntimeError):
                     w.run()
 
-            # After exceeding max_watch_retries on same fingerprint, it still tries only while fingerprint differs;
-            # verify recovery clears retries cleanly.
+            quiet_after_cap = w.run()
+            self.assertFalse(quiet_after_cap.dispatched)
+
+            # New GitHub state resets backoff and recovers cleanly
             fail[0] = False
+            gh.snapshot = make_snapshot("factory", "t2", "t1")
             res = w.run()
             self.assertTrue(res.dispatched)
+            self.assertFalse((state / "retries").exists())
+
+    def test_step_errors_do_not_advance_fingerprint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            cfg = FactoryConfig(max_watch_retries=2)
+            repo = RepoConfig(name="acme/widgets", file_path=state / "widgets.md")
+            gh = FakeGH()
+            gh.snapshot = make_snapshot("factory:pr-open", "t1", "t1")
+            driver = FakeDriver(ok=True)
+            calls = [0]
+
+            def dispatch() -> list[str]:
+                calls[0] += 1
+                if calls[0] == 1:
+                    return ["ERROR acme/widgets:merge: graphql limit"]
+                return ["merged acme/widgets#50"]
+
+            w = Watcher(cfg, [repo], gh, driver, dispatch, state_dir=state, now_fn=lambda: 100.0)
+            res1 = w.run()
+            self.assertTrue(res1.dispatched)
+            self.assertFalse((state / "fingerprint").exists())
+            self.assertEqual((state / "retries").read_text().strip(), "1")
+
+            # Next tick retries automatically even with identical GitHub snapshot
+            res2 = w.run()
+            self.assertTrue(res2.dispatched)
+            self.assertTrue((state / "fingerprint").exists())
             self.assertFalse((state / "retries").exists())
 
 

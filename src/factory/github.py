@@ -237,7 +237,7 @@ class GitHubClient:
             "--limit",
             "100",
             "--json",
-            "number,state,headRefName,baseRefName,url,mergeable,commits,statusCheckRollup,files,reviewDecision,mergedAt,updatedAt",
+            "number,state,headRefName,baseRefName,url,mergedAt,updatedAt",
         ]
         if head:
             args.extend(["--head", head])

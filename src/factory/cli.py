@@ -52,6 +52,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
             print(f"  {act}")
         if not res.actions:
             print("  nothing to do")
+        if any(a.startswith("ERROR ") for a in res.actions):
+            return 1
     else:
         print(f"quiet ({res.reason})")
     return 0

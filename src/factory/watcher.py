@@ -160,20 +160,27 @@ class Watcher:
         fingerprint = hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
         fp_file = self.state_dir / "fingerprint"
+        failed_fp_file = self.state_dir / "failed_fingerprint"
         retries_file = self.state_dir / "retries"
         last_sweep_file = self.state_dir / "last_dispatch_ts"
 
         prev_fp = fp_file.read_text(encoding="utf-8").strip() if fp_file.exists() else ""
+        failed_fp = failed_fp_file.read_text(encoding="utf-8").strip() if failed_fp_file.exists() else ""
         retries = int(retries_file.read_text(encoding="utf-8").strip()) if retries_file.exists() else 0
         last_ts = float(last_sweep_file.read_text(encoding="utf-8").strip()) if last_sweep_file.exists() else 0.0
         now = self.now_fn()
 
+        # New GitHub state resets any previous failure backoff.
+        if failed_fp and fingerprint != failed_fp:
+            retries = 0
+            failed_fp = ""
+
         reason = ""
         if force:
             reason = "forced"
-        elif fingerprint != prev_fp:
+        elif fingerprint != prev_fp and fingerprint != failed_fp:
             reason = "github state changed"
-        elif retries > 0 and retries <= self.config.max_watch_retries:
+        elif failed_fp and retries > 0 and retries <= self.config.max_watch_retries:
             reason = f"retry {retries} of {self.config.max_watch_retries}"
         elif has_time_sensitive and (now - last_ts) >= SWEEP_INTERVAL_SECONDS:
             reason = "periodic timeout/CI sweep"
@@ -184,14 +191,25 @@ class Watcher:
         try:
             actions = self.dispatch_fn()
         except Exception as exc:  # noqa: BLE001
-            next_retry = retries + 1
-            if next_retry <= self.config.max_watch_retries:
-                retries_file.write_text(str(next_retry), encoding="utf-8")
-            else:
-                retries_file.write_text(str(self.config.max_watch_retries + 1), encoding="utf-8")
+            self._record_failure(failed_fp_file, retries_file, fingerprint, retries)
             raise RuntimeError(f"dispatch failed ({reason}): {exc}") from exc
+
+        has_errors = any(str(a).startswith("ERROR ") for a in actions)
+        if has_errors:
+            # Keep previous fingerprint so failed steps retry up to max_watch_retries.
+            self._record_failure(failed_fp_file, retries_file, fingerprint, retries)
+            last_sweep_file.write_text(str(now), encoding="utf-8")
+            return WatchResult(True, f"{reason} (with errors)", actions)
 
         fp_file.write_text(fingerprint, encoding="utf-8")
         last_sweep_file.write_text(str(now), encoding="utf-8")
+        failed_fp_file.unlink(missing_ok=True)
         retries_file.unlink(missing_ok=True)
         return WatchResult(True, reason, actions)
+
+    def _record_failure(
+        self, failed_fp_file: Path, retries_file: Path, fingerprint: str, retries: int
+    ) -> None:
+        failed_fp_file.write_text(fingerprint, encoding="utf-8")
+        next_retry = retries + 1
+        retries_file.write_text(str(next_retry), encoding="utf-8")
