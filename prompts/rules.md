@@ -28,7 +28,8 @@ To ask: push WIP commits, comment on the issue with `🏭`, one crisp question, 
 - Run affected tests locally before pushing. Never weaken, skip, or delete an existing test to make CI pass.
 
 ## Git, PRs & Chains
-- Work on `factory/issue-<N>` branched from `START`. Make small, clear commits with no AI attribution trailers.
+- Work on `factory/issue-<N>` branched from `START`. Make small, clear commits.
+- **No AI attribution:** Never include AI attribution trailers or footers in commits or PR titles/descriptions (no `Co-Authored-By:` trailers, no `🤖 Generated with ...` footers).
 - Start **every** GitHub comment and reply with `🏭 ` (you post from the owner's account; this marker separates factory comments from theirs).
 - Every claim in the PR description must be true and backed by actual command output.
 - **Chains:** Sibling sub-issues linked by GitHub's `blocked_by` form stacked PRs. Each PR targets the branch of its blocking issue and updates the **Chain** section on all open PRs in the chain.

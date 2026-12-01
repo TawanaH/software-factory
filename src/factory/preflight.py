@@ -28,6 +28,11 @@ STUB_PATTERNS = [
     re.compile(r"^\s*pass\s*#\s*(?:todo|stub|implement)", re.IGNORECASE),
 ]
 
+AI_ATTRIBUTION_PATTERNS = [
+    re.compile(r"generated\s+with\s+\[?(?:claude|anthropic|codex|openai|gemini|copilot)", re.IGNORECASE),
+    re.compile(r"co-authored-by:.*(?:claude|anthropic|noreply@anthropic|codex|openai|gemini|copilot)", re.IGNORECASE),
+]
+
 DEPENDENCY_FILES = {
     "package.json",
     "package-lock.json",
@@ -192,6 +197,24 @@ def scan_added_stubs(cwd: Path, base_ref: str) -> list[StubFinding]:
     return findings
 
 
+def scan_commit_attributions(cwd: Path, base_ref: str) -> list[str]:
+    res = subprocess.run(
+        ["git", "-C", str(cwd), "log", "--format=%h %B%x1e", f"{base_ref}..HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    flagged: list[str] = []
+    for entry in res.stdout.split("\x1e"):
+        text = entry.strip()
+        if not text:
+            continue
+        if any(pat.search(text) for pat in AI_ATTRIBUTION_PATTERNS):
+            sha = text.split()[0]
+            flagged.append(sha)
+    return flagged
+
+
 def run_preflight(
     cwd: Path,
     base: str,
@@ -209,6 +232,7 @@ def run_preflight(
 
     stubs = scan_added_stubs(cwd, base_ref)
     dep_files = [f for f in files if Path(f).name in DEPENDENCY_FILES]
+    attribution_commits = scan_commit_attributions(cwd, base_ref)
 
     errors: list[str] = []
     warnings: list[str] = []
@@ -227,6 +251,12 @@ def run_preflight(
             errors.append(msg)
         else:
             warnings.append(msg)
+
+    if attribution_commits:
+        errors.append(
+            f"AI attribution trailer found in commit(s): {', '.join(attribution_commits)}. "
+            "Remove AI attribution from commit messages."
+        )
 
     checks: list[CommandCheck] = []
     if run_commands and repo and repo.preflight_commands:

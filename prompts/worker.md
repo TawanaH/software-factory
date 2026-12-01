@@ -42,7 +42,7 @@ Run the fresh-context / cross-model reviewer:
 - **Hard cap: 2 revision rounds.** If round 2 still returns blocking findings you disagree with or cannot cleanly resolve, stop with **Ending B** and present both sides to the author.
 
 ## 5. Open the PR (Evidence Package)
-Push your branch and open a ready-for-review PR:
+Push your branch and open a ready-for-review PR (do **not** append any AI attribution footer such as `🤖 Generated with ...` to the PR body):
 ```sh
 gh pr create --repo $REPO --base $START --head factory/issue-$ISSUE --title "<imperative title>" --body "..."
 ```

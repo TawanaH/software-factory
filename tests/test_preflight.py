@@ -69,6 +69,19 @@ class TestPreflight(unittest.TestCase):
             self.assertTrue(report.ok)
             self.assertIn("PASS", report.render_markdown())
 
+    def test_preflight_blocks_ai_attribution_in_commits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._init_repo(root)
+            git(root, "checkout", "-b", "factory/issue-3")
+            (root / "app.py").write_text("def add(a, b):\n    return a + b + 0\n")
+            git(root, "add", ".")
+            git(root, "commit", "-m", "Touch add\n\nCo-Authored-By: Claude <noreply@anthropic.com>")
+
+            report = run_preflight(root, "main", FactoryConfig(), run_commands=False)
+            self.assertFalse(report.ok)
+            self.assertTrue(any("AI attribution" in e for e in report.errors))
+
 
 if __name__ == "__main__":
     unittest.main()
