@@ -1,0 +1,8 @@
+[Unit]
+Description=Software factory watcher: wakes the dispatcher on GitHub changes
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=@FACTORY@/scripts/watch.sh
+TimeoutStartSec=50
