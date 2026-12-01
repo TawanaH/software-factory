@@ -1,42 +1,44 @@
 ---
 name: factory-issues
-description: Use when creating, drafting or splitting GitHub issues for the software factory, the system that turns issues labeled `factory` into PRs.
+description: Use when creating, drafting, or splitting GitHub issues for software-factory, the system that turns labeled GitHub issues into minimal, reviewed, CI-passing PRs.
 ---
 
-# Writing factory issues
+# Writing Factory Issues
 
-The factory lives in the checkout this skill is installed from: `$(readlink -f ~/.claude/skills/factory-issues)/../..`. It only works on repos that have a config file in its `factory/repos/` folder. Before writing issues, read `factory/rules.md` and that repo's config file. Workers already follow both, so an issue only needs what they don't say.
+The factory checkout lives at `$(readlink -f ~/.claude/skills/factory-issues)/../..`, and private repo configs live in `${SOFTWARE_FACTORY_HOME:-$HOME/.config/software-factory}/repos/`. Before writing issues, read `prompts/rules.md` and the target repo's config file so you don't repeat conventions workers already follow.
 
-## What a worker needs from an issue
-A worker treats the issue as the whole spec and the agreed plan. It can't ask follow-up questions without stopping. Every issue needs:
-- **Title:** an imperative sentence naming the outcome, such as "Add a retry to the label sync job".
-- **Problem:** what's wrong or missing today and why it matters. Give evidence: a file path, a command and its output, or an error message.
-- **Change:** what to build, naming the files, endpoints or tables you expect it to touch. Leave out anything the repo config already covers.
-- **Done when:** checkable outcomes, such as a command that passes, a behaviour a test pins, or an output that appears.
-- **Out of scope** (optional): nearby work the worker must leave alone.
-- **`Base: <branch>`** (optional, on its own line): the branch to build on and target, when it isn't the repo's base branch. In a chain, only the first issue needs it, because later links stack on the one before. The factory closes the issue when the PR merges into that branch.
+## What a Worker Needs From an Issue
+The worker treats the issue as the full spec and agreed plan. Every leaf issue needs:
+- **Title:** imperative outcome (e.g., `"Add retry backoff to webhook delivery"`).
+- **Problem:** what is wrong or missing today, with concrete evidence (file path, error output, failing command).
+- **Change:** minimal target design—name the files, endpoints, or functions to touch. Keep scope tight.
+- **Done when:** concrete, checkable outcomes (command that passes, test that pins behavior, observable output).
+- **Out of scope** (optional): nearby work the worker must leave untouched.
+- **`Base: <branch>`** (optional, on its own line): target branch if not the repo's default base branch. In a chain, only the first issue needs it.
 
-Size each issue for one reviewable PR, roughly 400 changed lines at most. If you're unsure how big it is, split it.
+Size each leaf issue for **one minimal PR** (roughly <= 400 changed lines). If unsure, split it.
 
-## Splitting work
-- A parent issue holds the overall goal. It's never labeled `factory` and never gets a PR.
-- Each piece is a sub-issue of the parent, and each sub-issue is one PR.
-- If a sub-issue needs another to land first, mark it "blocked by" that issue. That turns them into a chain, and the factory stacks their PRs in order.
-- Sub-issues with no dependency between them run in parallel as standalone PRs.
+## Splitting Work & Stacked Chains
+- **Parent issue:** holds the epic/goal. Never labeled `factory` and never gets a PR.
+- **Leaf sub-issues:** one PR each. Independent sub-issues run in parallel as standalone PRs.
+- **Chains:** link dependent sub-issues with GitHub's `blocked_by` relationship. The factory automatically stacks their PRs, retargets downstream PRs on merge, and rebases after squash-merges.
 
-## Creating issues
-Issues must be created from the factory owner's GitHub account. The dispatcher ignores issues from anyone else.
+## Choosing Model Tier
+- Default (`factory`): uses the standard `worker` model (fast, cost-effective).
+- Add `factory:complex` alongside `factory` only for tricky architecture, subtle concurrency, or multi-file refactors that warrant the stronger `worker_complex` model.
+
+## Creating Issues (Owner Account Only)
+The dispatcher only picks up issues authored by the authenticated `gh` user.
 
 ```sh
 R=<owner/name>
-gh issue create -R $R --title "..." --body-file body.md          # prints the issue URL
-id() { gh api repos/$R/issues/$1 --jq .id; }                      # number -> internal id
+gh issue create -R $R --title "..." --body-file body.md
+id() { gh api repos/$R/issues/$1 --jq .id; }
 gh api repos/$R/issues/<parent>/sub_issues -F sub_issue_id=$(id <child>)
 gh api repos/$R/issues/<later>/dependencies/blocked_by -F issue_id=$(id <earlier>)
+# Add the queue label LAST, after all sub-issue and blocked_by links are in place:
 gh issue edit <N> -R $R --add-label factory
 ```
 
-**Add the `factory` label last,** only after the issue's sub-issue and "blocked by" links are in place. The dispatcher may pick up a labeled issue within 5 minutes. If it sees the issue before its dependencies are linked, the worker starts from the wrong branch.
-
-## Before labeling
-Show the issues to the factory owner and get approval. Labeling is what starts the work.
+## Before Labeling
+Always show drafted issues to the factory owner for approval first. Adding `factory` starts execution within 1 minute.

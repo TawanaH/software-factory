@@ -1,0 +1,336 @@
+"""Configuration loading for software-factory.
+
+Private repo configs and machine-specific model settings live outside the git
+checkout (default: ~/.config/software-factory, override via SOFTWARE_FACTORY_HOME)
+so the same repo can be shared publicly and pulled cleanly across personal and
+work machines.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+DEFAULT_LABELS = {
+    "queue": "factory",
+    "in_progress": "factory:in-progress",
+    "pr_open": "factory:pr-open",
+    "blocked": "factory:blocked",
+    "complex": "factory:complex",
+}
+
+
+def factory_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def config_home() -> Path:
+    env = os.environ.get("SOFTWARE_FACTORY_HOME")
+    if env:
+        return Path(env).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    return base / "software-factory"
+
+
+def state_home() -> Path:
+    env = os.environ.get("SOFTWARE_FACTORY_STATE")
+    if env:
+        return Path(env).expanduser()
+    xdg = os.environ.get("XDG_STATE_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "state"
+    return base / "software-factory"
+
+
+@dataclass
+class ModelConfig:
+    provider: str = "claudeAgent"
+    model: str = "claude-sonnet-5-5"
+    options: dict[str, str] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "ModelConfig":
+        if not data:
+            return cls()
+        return cls(
+            provider=str(data.get("provider") or data.get("instanceId") or "claudeAgent"),
+            model=str(data.get("model") or "claude-sonnet-5-5"),
+            options={str(k): str(v) for k, v in (data.get("options") or {}).items()},
+        )
+
+
+@dataclass
+class ReviewConfig:
+    enabled: bool = True
+    max_rounds: int = 2
+    skip_max_lines: int = 25
+    max_diff_lines: int = 400
+    block_on_stubs: bool = True
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "ReviewConfig":
+        if not data:
+            return cls()
+        return cls(
+            enabled=bool(data.get("enabled", True)),
+            max_rounds=int(data.get("max_rounds", 2)),
+            skip_max_lines=int(data.get("skip_max_lines", 25)),
+            max_diff_lines=int(data.get("max_diff_lines", 400)),
+            block_on_stubs=bool(data.get("block_on_stubs", True)),
+        )
+
+
+@dataclass
+class RetroConfig:
+    enabled: bool = True
+    hour: int = 21
+    minute: int = 0
+    open_factory_issues: bool = False
+    factory_repo: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "RetroConfig":
+        if not data:
+            return cls()
+        return cls(
+            enabled=bool(data.get("enabled", True)),
+            hour=int(data.get("hour", 21)),
+            minute=int(data.get("minute", 0)),
+            open_factory_issues=bool(data.get("open_factory_issues", False)),
+            factory_repo=str(data.get("factory_repo", "")),
+        )
+
+
+@dataclass
+class FactoryConfig:
+    driver: str = "t3"
+    max_workers: int = 3
+    stuck_timeout_hours: float = 4.0
+    lgtm_ci_wait_hours: float = 1.0
+    max_watch_retries: int = 3
+    worker_model: ModelConfig = field(
+        default_factory=lambda: ModelConfig(
+            provider="claudeAgent", model="claude-sonnet-5-5", options={"effort": "medium"}
+        )
+    )
+    worker_complex_model: ModelConfig = field(
+        default_factory=lambda: ModelConfig(
+            provider="claudeAgent", model="claude-opus-5-5", options={"effort": "medium"}
+        )
+    )
+    reviewer_model: ModelConfig = field(
+        default_factory=lambda: ModelConfig(
+            provider="claudeAgent", model="claude-sonnet-5-5", options={"effort": "high"}
+        )
+    )
+    retro_model: ModelConfig = field(
+        default_factory=lambda: ModelConfig(
+            provider="claudeAgent", model="claude-haiku-5-5", options={"effort": "high"}
+        )
+    )
+    labels: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_LABELS))
+    review: ReviewConfig = field(default_factory=ReviewConfig)
+    retro: RetroConfig = field(default_factory=RetroConfig)
+    driver_options: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "FactoryConfig":
+        models = data.get("models") or {}
+        labels = dict(DEFAULT_LABELS)
+        labels.update({k: str(v) for k, v in (data.get("labels") or {}).items()})
+        return cls(
+            driver=str(data.get("driver", "t3")),
+            max_workers=int(data.get("max_workers", 3)),
+            stuck_timeout_hours=float(data.get("stuck_timeout_hours", 4.0)),
+            lgtm_ci_wait_hours=float(data.get("lgtm_ci_wait_hours", 1.0)),
+            max_watch_retries=int(data.get("max_watch_retries", 3)),
+            worker_model=ModelConfig.from_dict(models.get("worker")),
+            worker_complex_model=ModelConfig.from_dict(
+                models.get("worker_complex") or models.get("worker")
+            ),
+            reviewer_model=ModelConfig.from_dict(models.get("reviewer") or models.get("worker")),
+            retro_model=ModelConfig.from_dict(models.get("retro") or models.get("worker")),
+            labels=labels,
+            review=ReviewConfig.from_dict(data.get("review")),
+            retro=RetroConfig.from_dict(data.get("retro")),
+            driver_options=dict(data.get("driver_options") or {}),
+        )
+
+
+@dataclass
+class PathReviewerRule:
+    path_prefix: str
+    reviewer: str
+
+
+@dataclass
+class RepoConfig:
+    name: str  # owner/repo
+    file_path: Path
+    base_branch: str = "main"
+    local_clone: Path | None = None
+    t3_project: str = ""
+    merge_method: str = "squash"
+    branch_protection: bool = False
+    require_human_approval: bool = False
+    auto_merge_on_lgtm: bool = True
+    max_diff_lines: int | None = None
+    preflight_commands: list[str] = field(default_factory=list)
+    cleanup_commands: list[str] = field(default_factory=list)
+    protected_paths: list[PathReviewerRule] = field(default_factory=list)
+    body: str = ""
+
+    @property
+    def short_name(self) -> str:
+        return self.name.split("/", 1)[-1]
+
+
+def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
+    """Parse a lightweight YAML-subset frontmatter block without third-party deps.
+
+    Supports:
+      key: value
+      key:
+        - item 1
+        - item 2
+    """
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}, text
+
+    end_idx = None
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            end_idx = i
+            break
+    if end_idx is None:
+        return {}, text
+
+    data: dict[str, Any] = {}
+    current_list_key: str | None = None
+
+    for raw in lines[1:end_idx]:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("- ") and current_list_key is not None:
+            item = _parse_scalar(stripped[2:].strip())
+            data.setdefault(current_list_key, []).append(item)
+            continue
+        if ":" in raw:
+            key, val = raw.split(":", 1)
+            key = key.strip()
+            val = val.strip()
+            if val == "":
+                data[key] = []
+                current_list_key = key
+            else:
+                data[key] = _parse_scalar(val)
+                current_list_key = None
+
+    body = "\n".join(lines[end_idx + 1 :]).lstrip("\n")
+    return data, body
+
+
+def _parse_scalar(val: str) -> Any:
+    if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
+        return val[1:-1]
+    low = val.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if re.fullmatch(r"-?\d+", val):
+        return int(val)
+    return val
+
+
+def load_factory_config(home: Path | None = None) -> FactoryConfig:
+    home_dir = home or config_home()
+    cfg_path = home_dir / "config.json"
+    if not cfg_path.exists():
+        return FactoryConfig()
+    with cfg_path.open("r", encoding="utf-8") as fh:
+        raw = json.load(fh)
+    if not isinstance(raw, dict):
+        raise ValueError(f"{cfg_path} must contain a JSON object")
+    return FactoryConfig.from_dict(raw)
+
+
+def load_repo_config(path: Path) -> RepoConfig:
+    text = path.read_text(encoding="utf-8")
+    meta, body = parse_frontmatter(text)
+
+    repo_name = str(meta.get("repo") or "").strip()
+    if not repo_name:
+        for line in body.splitlines():
+            m = re.match(r"^#\s+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\s*$", line.strip())
+            if m:
+                repo_name = m.group(1)
+                break
+    if "/" not in repo_name:
+        raise ValueError(f"Missing valid 'repo: owner/name' in {path}")
+
+    local_clone_raw = str(meta.get("local_clone") or "").strip()
+    local_clone = Path(local_clone_raw).expanduser() if local_clone_raw else None
+
+    protected_paths: list[PathReviewerRule] = []
+    for entry in meta.get("protected_paths") or []:
+        text_entry = str(entry)
+        if ":" in text_entry:
+            prefix, reviewer = text_entry.split(":", 1)
+            protected_paths.append(
+                PathReviewerRule(path_prefix=prefix.strip(), reviewer=reviewer.strip())
+            )
+        else:
+            protected_paths.append(
+                PathReviewerRule(path_prefix=text_entry.strip(), reviewer="a human reviewer")
+            )
+
+    merge_method = str(meta.get("merge_method") or "squash").strip().lower()
+    if merge_method not in {"merge", "squash", "rebase"}:
+        raise ValueError(f"Invalid merge_method '{merge_method}' in {path}")
+
+    max_diff = meta.get("max_diff_lines")
+    max_diff_int = int(max_diff) if isinstance(max_diff, int) else None
+
+    return RepoConfig(
+        name=repo_name,
+        file_path=path,
+        base_branch=str(meta.get("base_branch") or "main").strip(),
+        local_clone=local_clone,
+        t3_project=str(meta.get("t3_project") or "").strip(),
+        merge_method=merge_method,
+        branch_protection=bool(meta.get("branch_protection", False)),
+        require_human_approval=bool(meta.get("require_human_approval", False)),
+        auto_merge_on_lgtm=bool(meta.get("auto_merge_on_lgtm", True)),
+        max_diff_lines=max_diff_int,
+        preflight_commands=[str(c) for c in (meta.get("preflight_commands") or [])],
+        cleanup_commands=[str(c) for c in (meta.get("cleanup_commands") or [])],
+        protected_paths=protected_paths,
+        body=body,
+    )
+
+
+def load_repo_configs(home: Path | None = None) -> list[RepoConfig]:
+    home_dir = home or config_home()
+    repos_dir = home_dir / "repos"
+    if not repos_dir.exists():
+        return []
+    configs: list[RepoConfig] = []
+    for md in sorted(repos_dir.glob("*.md")):
+        if md.name.startswith(".") or md.name.endswith(".example.md"):
+            continue
+        configs.append(load_repo_config(md))
+    return configs
+
+
+def find_repo_config(repo_identifier: str, home: Path | None = None) -> RepoConfig | None:
+    for cfg in load_repo_configs(home):
+        if cfg.name == repo_identifier or cfg.short_name == repo_identifier:
+            return cfg
+    return None

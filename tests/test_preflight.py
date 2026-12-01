@@ -1,0 +1,74 @@
+"""Tests for deterministic preflight anti-slop gate against a real git repo."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from factory.config import FactoryConfig, RepoConfig  # noqa: E402
+from factory.preflight import run_preflight  # noqa: E402
+
+
+def git(cwd: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True)
+
+
+class TestPreflight(unittest.TestCase):
+    def _init_repo(self, path: Path) -> None:
+        git(path, "init", "-b", "main")
+        git(path, "config", "user.email", "test@example.com")
+        git(path, "config", "user.name", "Test")
+        (path / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        git(path, "add", ".")
+        git(path, "commit", "-m", "initial")
+
+    def test_preflight_blocks_stubs_and_command_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._init_repo(root)
+            git(root, "checkout", "-b", "factory/issue-1")
+            (root / "app.py").write_text(
+                "def add(a, b):\n    # TODO: handle floats\n    return a + b\n",
+                encoding="utf-8",
+            )
+            (root / "package.json").write_text('{"name": "demo"}\n', encoding="utf-8")
+            git(root, "add", ".")
+            git(root, "commit", "-m", "add stub")
+
+            cfg = FactoryConfig()
+            repo = RepoConfig(
+                name="acme/demo",
+                file_path=root / "demo.md",
+                preflight_commands=["python3 -c 'import sys; sys.exit(0)'", "python3 -c 'import sys; sys.exit(1)'"],
+            )
+            report = run_preflight(root, "main", cfg, repo=repo)
+            self.assertFalse(report.ok)
+            self.assertEqual(len(report.stubs), 1)
+            self.assertEqual(report.dependency_files_touched, ["package.json"])
+            self.assertEqual(len(report.command_checks), 2)
+            self.assertTrue(report.command_checks[0].passed)
+            self.assertFalse(report.command_checks[1].passed)
+
+    def test_preflight_passes_clean_minimal_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._init_repo(root)
+            git(root, "checkout", "-b", "factory/issue-2")
+            (root / "app.py").write_text("def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n")
+            git(root, "add", ".")
+            git(root, "commit", "-m", "add sub")
+
+            cfg = FactoryConfig()
+            repo = RepoConfig(name="acme/demo", file_path=root / "demo.md", preflight_commands=["true"])
+            report = run_preflight(root, "main", cfg, repo=repo)
+            self.assertTrue(report.ok)
+            self.assertIn("PASS", report.render_markdown())
+
+
+if __name__ == "__main__":
+    unittest.main()

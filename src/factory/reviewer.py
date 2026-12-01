@@ -1,0 +1,218 @@
+"""Fresh-context / cross-model minimalist reviewer gate.
+
+Breaks model monoculture and confirmation bias by sending ONLY the issue spec,
+repo rules, and git diff to an independent reviewer session with a strict JSON
+verdict schema. Skips tiny diffs automatically to save quota.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .config import FactoryConfig, RepoConfig, factory_root
+from .drivers import BaseDriver
+from .github import GitHubClient
+from .preflight import compute_diff_stats, resolve_base_ref
+from .telemetry import TelemetryStore
+
+MAX_DIFF_CHARS = 80_000
+
+
+@dataclass
+class ReviewResult:
+    verdict: str  # "clean" | "revise"
+    summary: str
+    findings: list[dict[str, Any]] = field(default_factory=list)
+    skipped: bool = False
+    model: str = ""
+
+    @property
+    def is_clean(self) -> bool:
+        return self.verdict == "clean"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "verdict": self.verdict,
+            "summary": self.summary,
+            "findings": self.findings,
+            "skipped": self.skipped,
+            "model": self.model,
+        }
+
+
+def run_review(
+    cwd: Path,
+    base: str,
+    config: FactoryConfig,
+    driver: BaseDriver,
+    repo: RepoConfig | None = None,
+    issue_num: int | None = None,
+    gh: GitHubClient | None = None,
+    telemetry: TelemetryStore | None = None,
+    force: bool = False,
+    factory_dir: Path | None = None,
+) -> ReviewResult:
+    fdir = factory_dir or factory_root()
+    base_ref = resolve_base_ref(cwd, base)
+    files, added, deleted = compute_diff_stats(cwd, base_ref)
+    total_changed = added + deleted
+
+    if not config.review.enabled and not force:
+        return ReviewResult(
+            verdict="clean",
+            summary="Independent review is disabled in config.",
+            skipped=True,
+        )
+
+    if total_changed == 0:
+        return ReviewResult(
+            verdict="clean",
+            summary=f"No changes against {base_ref}.",
+            skipped=True,
+        )
+
+    if not force and total_changed <= config.review.skip_max_lines:
+        return ReviewResult(
+            verdict="clean",
+            summary=(
+                f"Skipped independent review: diff is {total_changed} lines "
+                f"(<= skip_max_lines={config.review.skip_max_lines})."
+            ),
+            skipped=True,
+        )
+
+    diff_res = subprocess.run(
+        ["git", "-C", str(cwd), "diff", f"{base_ref}...HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    diff_text = diff_res.stdout
+    if len(diff_text) > MAX_DIFF_CHARS:
+        diff_text = (
+            diff_text[:MAX_DIFF_CHARS]
+            + f"\n\n... [diff truncated at {MAX_DIFF_CHARS} chars; total changed lines: {total_changed}]"
+        )
+
+    issue_section = "(No GitHub issue metadata provided.)"
+    if repo and issue_num is not None and gh is not None:
+        try:
+            issue = gh.get_issue_api(repo.name, issue_num)
+            issue_section = f"# Issue #{issue_num}: {issue.get('title', '')}\n\n{issue.get('body', '')}"
+        except Exception as exc:  # noqa: BLE001
+            issue_section = f"(Failed to load issue #{issue_num}: {exc})"
+
+    reviewer_prompt_path = fdir / "prompts" / "reviewer.md"
+    rules_path = fdir / "prompts" / "rules.md"
+    schema_path = fdir / "schemas" / "review-verdict.json"
+
+    reviewer_instructions = reviewer_prompt_path.read_text(encoding="utf-8")
+    rules_text = rules_path.read_text(encoding="utf-8") if rules_path.exists() else ""
+    repo_text = repo.body if repo else ""
+
+    full_prompt = (
+        f"{reviewer_instructions}\n\n"
+        f"---\n## Global Factory Rules\n{rules_text}\n\n"
+        f"---\n## Repo Conventions\n{repo_text or '(none)'}\n\n"
+        f"---\n## Issue Spec\n{issue_section}\n\n"
+        f"---\n## Diff Stats\n"
+        f"Base: `{base_ref}` | Files: {len(files)} | +{added} / -{deleted} lines "
+        f"(budget: {repo.max_diff_lines if (repo and repo.max_diff_lines) else config.review.max_diff_lines})\n\n"
+        f"```diff\n{diff_text}\n```\n\n"
+        "Respond ONLY with valid JSON matching the review-verdict schema."
+    )
+
+    title = (
+        f"factory review {repo.name}#{issue_num}"
+        if (repo and issue_num is not None)
+        else f"factory review {cwd.name}"
+    )
+    raw = driver.run_one_shot(
+        cwd=cwd,
+        prompt=full_prompt,
+        model=config.reviewer_model,
+        title=title,
+        output_schema_path=schema_path if schema_path.exists() else None,
+        project=repo.t3_project if (repo and repo.t3_project) else None,
+    )
+    result = parse_review_verdict(raw, model=config.reviewer_model.model)
+
+    if telemetry is not None:
+        categories = [str(f.get("category") or "other") for f in result.findings]
+        telemetry.record(
+            "reviewer_verdict",
+            repo=repo.name if repo else "",
+            issue=issue_num,
+            verdict=result.verdict,
+            model=config.reviewer_model.model,
+            finding_count=len(result.findings),
+            categories=categories,
+            changed_lines=total_changed,
+        )
+
+    return result
+
+
+def parse_review_verdict(raw: str, model: str = "") -> ReviewResult:
+    data = _extract_json_object(raw)
+    if not isinstance(data, dict):
+        return ReviewResult(
+            verdict="revise",
+            summary="Reviewer returned non-JSON output; inspect manually.",
+            findings=[
+                {
+                    "severity": "blocking",
+                    "category": "other",
+                    "file": "",
+                    "line": 0,
+                    "message": raw.strip()[:500],
+                    "suggestion": "Re-run review or check reviewer model configuration.",
+                }
+            ],
+            model=model,
+        )
+
+    findings = [f for f in (data.get("findings") or []) if isinstance(f, dict)]
+    blocking = [f for f in findings if str(f.get("severity") or "").lower() == "blocking"]
+    verdict = str(data.get("verdict") or "").lower()
+    if verdict not in {"clean", "revise"}:
+        verdict = "revise" if blocking else "clean"
+    if verdict == "revise" and not blocking and not findings:
+        verdict = "clean"
+
+    return ReviewResult(
+        verdict=verdict,
+        summary=str(data.get("summary") or ("Looks clean." if verdict == "clean" else "Revisions needed.")),
+        findings=findings,
+        model=model,
+    )
+
+
+def _extract_json_object(text: str) -> Any:
+    stripped = text.strip()
+    if not stripped:
+        return None
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError:
+        pass
+    # Handle fenced JSON blocks if an adapter didn't enforce schema natively.
+    match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", stripped, re.DOTALL)
+    if match:
+        try:
+            return json.loads(match.group(1))
+        except json.JSONDecodeError:
+            pass
+    start = stripped.find("{")
+    end = stripped.rfind("}")
+    if start != -1 and end > start:
+        try:
+            return json.loads(stripped[start : end + 1])
+        except json.JSONDecodeError:
+            pass
+    return None

@@ -1,0 +1,151 @@
+"""Tests for the zero-token fingerprint watcher."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from factory.config import FactoryConfig, RepoConfig  # noqa: E402
+from factory.watcher import SWEEP_INTERVAL_SECONDS, Watcher  # noqa: E402
+
+
+class FakeDriver:
+    name = "fake"
+
+    def __init__(self, ok: bool = True) -> None:
+        self.ok = ok
+
+    def is_available(self) -> tuple[bool, str]:
+        return (self.ok, "ready" if self.ok else "closed")
+
+
+class FakeGH:
+    def __init__(self) -> None:
+        self.snapshot: dict[str, Any] = {}
+
+    def watch_snapshot(self, repo: str, labels: list[str]) -> dict[str, Any]:
+        return self.snapshot
+
+
+def make_snapshot(label: str, issue_at: str, pr_at: str, rollup: str = "SUCCESS") -> dict[str, Any]:
+    return {
+        "data": {
+            "repository": {
+                "issues": {
+                    "nodes": [
+                        {
+                            "number": 5,
+                            "updatedAt": issue_at,
+                            "labels": {"nodes": [{"name": label}]},
+                        }
+                    ]
+                },
+                "pullRequests": {
+                    "nodes": [
+                        {
+                            "number": 50,
+                            "headRefName": "factory/issue-5",
+                            "baseRefName": "main",
+                            "updatedAt": pr_at,
+                            "mergeable": "MERGEABLE",
+                            "commits": {
+                                "nodes": [
+                                    {"commit": {"oid": "abc", "statusCheckRollup": {"state": rollup}}}
+                                ]
+                            },
+                        }
+                    ]
+                },
+            }
+        }
+    }
+
+
+class TestWatcher(unittest.TestCase):
+    def test_change_detection_and_in_progress_muting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            cfg = FactoryConfig()
+            repo = RepoConfig(name="acme/widgets", file_path=state / "widgets.md")
+            gh = FakeGH()
+            driver = FakeDriver(ok=True)
+            now = [1000.0]
+            wakes = [0]
+
+            def dispatch() -> list[str]:
+                wakes[0] += 1
+                return ["ok"]
+
+            w = Watcher(cfg, [repo], gh, driver, dispatch, state_dir=state, now_fn=lambda: now[0])
+
+            # 1. First run wakes
+            gh.snapshot = make_snapshot("factory:pr-open", "t1", "t1")
+            res = w.run()
+            self.assertTrue(res.dispatched)
+            self.assertEqual(wakes[0], 1)
+
+            # 2. Unchanged stays quiet
+            res = w.run()
+            self.assertFalse(res.dispatched)
+            self.assertEqual(wakes[0], 1)
+
+            # 3. Owner comment on pr-open PR wakes
+            gh.snapshot = make_snapshot("factory:pr-open", "t1", "t2")
+            res = w.run()
+            self.assertTrue(res.dispatched)
+            self.assertEqual(wakes[0], 2)
+
+            # 4. Moving to in-progress wakes once, then worker churn stays quiet
+            gh.snapshot = make_snapshot("factory:in-progress", "t3", "t3")
+            self.assertTrue(w.run().dispatched)
+            gh.snapshot = make_snapshot("factory:in-progress", "t4", "t4")
+            self.assertFalse(w.run().dispatched)
+
+            # 5. Periodic sweep triggers after SWEEP_INTERVAL_SECONDS while in-progress
+            now[0] += SWEEP_INTERVAL_SECONDS + 1
+            res = w.run()
+            self.assertTrue(res.dispatched)
+            self.assertIn("sweep", res.reason)
+
+            # 6. Driver unavailable stays quiet
+            driver.ok = False
+            gh.snapshot = make_snapshot("factory:pr-open", "t5", "t5")
+            res = w.run()
+            self.assertFalse(res.dispatched)
+
+    def test_retries_cap_and_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            cfg = FactoryConfig(max_watch_retries=2)
+            repo = RepoConfig(name="acme/widgets", file_path=state / "widgets.md")
+            gh = FakeGH()
+            gh.snapshot = make_snapshot("factory", "t1", "t1")
+            driver = FakeDriver(ok=True)
+            fail = [True]
+
+            def dispatch() -> list[str]:
+                if fail[0]:
+                    raise RuntimeError("boom")
+                return ["recovered"]
+
+            w = Watcher(cfg, [repo], gh, driver, dispatch, state_dir=state, now_fn=lambda: 100.0)
+
+            for _ in range(3):
+                with self.assertRaises(RuntimeError):
+                    w.run()
+
+            # After exceeding max_watch_retries on same fingerprint, it still tries only while fingerprint differs;
+            # verify recovery clears retries cleanly.
+            fail[0] = False
+            res = w.run()
+            self.assertTrue(res.dispatched)
+            self.assertFalse((state / "retries").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

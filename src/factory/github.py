@@ -1,0 +1,337 @@
+"""GitHub CLI (`gh`) client wrapper for deterministic watcher & dispatcher operations."""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
+
+BOT_PREFIX = "🏭"
+
+WATCH_GRAPHQL = """
+query($owner: String!, $name: String!, $labels: [String!]) {
+  repository(owner: $owner, name: $name) {
+    issues(states: OPEN, first: 100, labels: $labels) {
+      nodes {
+        number
+        updatedAt
+        labels(first: 20) { nodes { name } }
+      }
+    }
+    pullRequests(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes {
+        number
+        headRefName
+        baseRefName
+        updatedAt
+        mergeable
+        commits(last: 1) {
+          nodes {
+            commit {
+              oid
+              statusCheckRollup { state }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+""".strip()
+
+
+class GitHubError(RuntimeError):
+    pass
+
+
+def parse_iso(ts: str) -> datetime:
+    return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+
+
+def is_bot_comment(body: str | None) -> bool:
+    return (body or "").lstrip().startswith(BOT_PREFIX)
+
+
+def is_lgtm(body: str | None) -> bool:
+    if not body:
+        return False
+    cleaned = re.sub(r"[\s.!?,;:]+$", "", body.strip())
+    return cleaned.lower() == "lgtm"
+
+
+def extract_base_branch(issue_body: str | None) -> str | None:
+    if not issue_body:
+        return None
+    for line in issue_body.splitlines():
+        m = re.match(r"^\s*Base:\s*([A-Za-z0-9._/\-]+)\s*$", line)
+        if m:
+            return m.group(1)
+    return None
+
+
+@dataclass
+class CommandResult:
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+class GitHubClient:
+    def __init__(self, gh_bin: str = "gh") -> None:
+        self.gh_bin = gh_bin
+
+    def _run(self, args: list[str], check: bool = True) -> CommandResult:
+        proc = subprocess.run(
+            [self.gh_bin, *args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if check and proc.returncode != 0:
+            raise GitHubError(
+                f"gh {' '.join(args[:4])} failed ({proc.returncode}): {proc.stderr.strip()}"
+            )
+        return CommandResult(proc.returncode, proc.stdout, proc.stderr)
+
+    def _json(self, args: list[str]) -> Any:
+        res = self._run(args)
+        text = res.stdout.strip()
+        if not text:
+            return None
+        return json.loads(text)
+
+    def get_owner(self) -> str:
+        res = self._run(["api", "user", "--jq", ".login"])
+        return res.stdout.strip()
+
+    def watch_snapshot(self, repo: str, labels: list[str]) -> dict[str, Any]:
+        owner, name = repo.split("/", 1)
+        args = [
+            "api",
+            "graphql",
+            "-F",
+            f"owner={owner}",
+            "-F",
+            f"name={name}",
+            "-f",
+            f"query={WATCH_GRAPHQL}",
+        ]
+        for label in labels:
+            args.extend(["-f", f"labels[]={label}"])
+        return self._json(args) or {}
+
+    def list_issues(
+        self,
+        repo: str,
+        label: str,
+        state: str = "open",
+        author: str | None = None,
+    ) -> list[dict[str, Any]]:
+        args = [
+            "issue",
+            "list",
+            "--repo",
+            repo,
+            "--state",
+            state,
+            "--label",
+            label,
+            "--limit",
+            "100",
+            "--json",
+            "number,title,body,author,labels,url,updatedAt,state",
+        ]
+        if author:
+            args.extend(["--author", author])
+        return self._json(args) or []
+
+    def get_issue_api(self, repo: str, issue_num: int) -> dict[str, Any]:
+        return self._json(["api", f"repos/{repo}/issues/{issue_num}"]) or {}
+
+    def list_issue_comments(self, repo: str, issue_num: int) -> list[dict[str, Any]]:
+        raw = (
+            self._json(
+                ["api", "--paginate", "--slurp", f"repos/{repo}/issues/{issue_num}/comments"]
+            )
+            or []
+        )
+        return _flatten_slurp(raw)
+
+    def list_issue_timeline(self, repo: str, issue_num: int) -> list[dict[str, Any]]:
+        raw = (
+            self._json(
+                ["api", "--paginate", "--slurp", f"repos/{repo}/issues/{issue_num}/timeline"]
+            )
+            or []
+        )
+        return _flatten_slurp(raw)
+
+    def list_blocked_by(self, repo: str, issue_num: int) -> list[dict[str, Any]]:
+        res = self._run(
+            ["api", f"repos/{repo}/issues/{issue_num}/dependencies/blocked_by"],
+            check=False,
+        )
+        if res.returncode != 0:
+            return []
+        text = res.stdout.strip()
+        return json.loads(text) if text else []
+
+    def branch_exists(self, repo: str, branch: str) -> bool:
+        res = self._run(["api", f"repos/{repo}/branches/{branch}"], check=False)
+        return res.returncode == 0
+
+    def delete_remote_branch(self, repo: str, branch: str) -> bool:
+        res = self._run(["api", "-X", "DELETE", f"repos/{repo}/git/refs/heads/{branch}"], check=False)
+        return res.returncode == 0
+
+    def edit_issue_labels(
+        self,
+        repo: str,
+        issue_num: int,
+        add: list[str] | None = None,
+        remove: list[str] | None = None,
+    ) -> None:
+        args = ["issue", "edit", str(issue_num), "--repo", repo]
+        for label in add or []:
+            args.extend(["--add-label", label])
+        for label in remove or []:
+            args.extend(["--remove-label", label])
+        if len(args) > 5:
+            self._run(args)
+
+    def comment_issue(self, repo: str, issue_num: int, body: str) -> None:
+        self._run(["issue", "comment", str(issue_num), "--repo", repo, "--body", body])
+
+    def close_issue(self, repo: str, issue_num: int, comment: str) -> None:
+        self._run(
+            [
+                "issue",
+                "close",
+                str(issue_num),
+                "--repo",
+                repo,
+                "--reason",
+                "completed",
+                "--comment",
+                comment,
+            ]
+        )
+
+    def list_prs(
+        self,
+        repo: str,
+        state: str = "all",
+        head: str | None = None,
+        base: str | None = None,
+    ) -> list[dict[str, Any]]:
+        args = [
+            "pr",
+            "list",
+            "--repo",
+            repo,
+            "--state",
+            state,
+            "--limit",
+            "100",
+            "--json",
+            "number,state,headRefName,baseRefName,url,mergeable,commits,statusCheckRollup,files,reviewDecision,mergedAt,updatedAt",
+        ]
+        if head:
+            args.extend(["--head", head])
+        if base:
+            args.extend(["--base", base])
+        return self._json(args) or []
+
+    def get_pr(self, repo: str, pr_num: int) -> dict[str, Any]:
+        return (
+            self._json(
+                [
+                    "pr",
+                    "view",
+                    str(pr_num),
+                    "--repo",
+                    repo,
+                    "--json",
+                    "number,state,headRefName,baseRefName,url,mergeable,commits,statusCheckRollup,files,reviewDecision,mergedAt,updatedAt",
+                ]
+            )
+            or {}
+        )
+
+    def list_pr_review_comments(self, repo: str, pr_num: int) -> list[dict[str, Any]]:
+        raw = (
+            self._json(["api", "--paginate", "--slurp", f"repos/{repo}/pulls/{pr_num}/comments"])
+            or []
+        )
+        return _flatten_slurp(raw)
+
+    def list_pr_reviews(self, repo: str, pr_num: int) -> list[dict[str, Any]]:
+        raw = (
+            self._json(["api", "--paginate", "--slurp", f"repos/{repo}/pulls/{pr_num}/reviews"])
+            or []
+        )
+        return _flatten_slurp(raw)
+
+    def list_pr_issue_comments(self, repo: str, pr_num: int) -> list[dict[str, Any]]:
+        raw = (
+            self._json(["api", "--paginate", "--slurp", f"repos/{repo}/issues/{pr_num}/comments"])
+            or []
+        )
+        return _flatten_slurp(raw)
+
+    def comment_pr(self, repo: str, pr_num: int, body: str) -> None:
+        self._run(["pr", "comment", str(pr_num), "--repo", repo, "--body", body])
+
+    def edit_pr_base(self, repo: str, pr_num: int, base: str) -> None:
+        self._run(["pr", "edit", str(pr_num), "--repo", repo, "--base", base])
+
+    def merge_pr(self, repo: str, pr_num: int, method: str, head_sha: str) -> None:
+        self._run(
+            [
+                "pr",
+                "merge",
+                str(pr_num),
+                "--repo",
+                repo,
+                f"--{method}",
+                "--match-head-commit",
+                head_sha,
+            ]
+        )
+
+    def create_issue(self, repo: str, title: str, body: str, labels: list[str] | None = None) -> str:
+        args = ["issue", "create", "--repo", repo, "--title", title, "--body", body]
+        for label in labels or []:
+            args.extend(["--label", label])
+        return self._run(args).stdout.strip()
+
+    def ensure_label(self, repo: str, name: str, color: str, description: str) -> None:
+        self._run(
+            [
+                "label",
+                "create",
+                name,
+                "--repo",
+                repo,
+                "--color",
+                color,
+                "--description",
+                description,
+                "--force",
+            ]
+        )
+
+
+def _flatten_slurp(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        if isinstance(item, list):
+            out.extend(x for x in item if isinstance(x, dict))
+        elif isinstance(item, dict):
+            out.append(item)
+    return out

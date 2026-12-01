@@ -1,0 +1,219 @@
+"""Cross-platform scheduler installer: Linux systemd --user & macOS launchd."""
+
+from __future__ import annotations
+
+import os
+import platform
+import plistlib
+import subprocess
+import sys
+from pathlib import Path
+
+from .config import FactoryConfig, factory_root, state_home
+
+MAC_WATCH_LABEL = "dev.software-factory.watch"
+MAC_RETRO_LABEL = "dev.software-factory.retro"
+
+
+def default_path_env() -> str:
+    home = str(Path.home())
+    parts = [
+        f"{home}/.local/bin",
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ]
+    return ":".join(parts)
+
+
+def render_systemd_units(
+    factory_bin: Path,
+    config: FactoryConfig,
+) -> dict[str, str]:
+    path_env = default_path_env()
+    units: dict[str, str] = {
+        "software-factory-watch.service": (
+            "[Unit]\n"
+            "Description=Software factory watcher: dispatches on GitHub changes\n\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            f"Environment=PATH={path_env}\n"
+            f"ExecStart={factory_bin} watch\n"
+            "TimeoutStartSec=120\n"
+        ),
+        "software-factory-watch.timer": (
+            "[Unit]\n"
+            "Description=Run software factory watcher every minute\n\n"
+            "[Timer]\n"
+            "OnBootSec=1min\n"
+            "OnUnitActiveSec=1min\n"
+            "AccuracySec=5s\n\n"
+            "[Install]\n"
+            "WantedBy=timers.target\n"
+        ),
+    }
+    if config.retro.enabled:
+        hh = f"{config.retro.hour:02d}"
+        mm = f"{config.retro.minute:02d}"
+        units["software-factory-retro.service"] = (
+            "[Unit]\n"
+            "Description=Software factory daily self-improving retro\n\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            f"Environment=PATH={path_env}\n"
+            f"ExecStart={factory_bin} retro\n"
+            "TimeoutStartSec=300\n"
+        )
+        units["software-factory-retro.timer"] = (
+            "[Unit]\n"
+            "Description=Run software factory daily retro\n\n"
+            "[Timer]\n"
+            f"OnCalendar=*-*-* {hh}:{mm}:00\n"
+            "Persistent=true\n\n"
+            "[Install]\n"
+            "WantedBy=timers.target\n"
+        )
+    return units
+
+
+def render_launchd_plists(
+    factory_bin: Path,
+    config: FactoryConfig,
+    log_dir: Path,
+) -> dict[str, bytes]:
+    env = {"PATH": default_path_env()}
+    watch_plist = {
+        "Label": MAC_WATCH_LABEL,
+        "ProgramArguments": [str(factory_bin), "watch"],
+        "StartInterval": 60,
+        "RunAtLoad": True,
+        "EnvironmentVariables": env,
+        "StandardOutPath": str(log_dir / "watch.stdout.log"),
+        "StandardErrorPath": str(log_dir / "watch.stderr.log"),
+    }
+    plists: dict[str, bytes] = {
+        f"{MAC_WATCH_LABEL}.plist": plistlib.dumps(watch_plist),
+    }
+    if config.retro.enabled:
+        retro_plist = {
+            "Label": MAC_RETRO_LABEL,
+            "ProgramArguments": [str(factory_bin), "retro"],
+            "StartCalendarInterval": {
+                "Hour": config.retro.hour,
+                "Minute": config.retro.minute,
+            },
+            "EnvironmentVariables": env,
+            "StandardOutPath": str(log_dir / "retro.stdout.log"),
+            "StandardErrorPath": str(log_dir / "retro.stderr.log"),
+        }
+        plists[f"{MAC_RETRO_LABEL}.plist"] = plistlib.dumps(retro_plist)
+    return plists
+
+
+def install_schedule(
+    config: FactoryConfig,
+    dry_run: bool = False,
+    os_name: str | None = None,
+) -> list[str]:
+    system = (os_name or platform.system()).lower()
+    factory_bin = factory_root() / "bin" / "factory"
+    logs: list[str] = []
+
+    if system == "linux":
+        dest = Path.home() / ".config" / "systemd" / "user"
+        units = render_systemd_units(factory_bin, config)
+        if dry_run:
+            for name in sorted(units):
+                logs.append(f"[dry-run] would write {dest / name}")
+            return logs
+        dest.mkdir(parents=True, exist_ok=True)
+        for name, content in units.items():
+            (dest / name).write_text(content, encoding="utf-8")
+            logs.append(f"wrote {dest / name}")
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+        subprocess.run(
+            ["systemctl", "--user", "enable", "--now", "software-factory-watch.timer"],
+            check=True,
+        )
+        logs.append("enabled software-factory-watch.timer")
+        if config.retro.enabled:
+            subprocess.run(
+                ["systemctl", "--user", "enable", "--now", "software-factory-retro.timer"],
+                check=True,
+            )
+            logs.append("enabled software-factory-retro.timer")
+        return logs
+
+    if system == "darwin":
+        dest = Path.home() / "Library" / "LaunchAgents"
+        log_dir = state_home() / "logs"
+        plists = render_launchd_plists(factory_bin, config, log_dir)
+        if dry_run:
+            for name in sorted(plists):
+                logs.append(f"[dry-run] would write {dest / name}")
+            return logs
+        dest.mkdir(parents=True, exist_ok=True)
+        log_dir.mkdir(parents=True, exist_ok=True)
+        uid = str(os.getuid())
+        for name, data in plists.items():
+            plist_path = dest / name
+            plist_path.write_bytes(data)
+            label = name.removesuffix(".plist")
+            subprocess.run(
+                ["launchctl", "bootout", f"gui/{uid}/{label}"],
+                capture_output=True,
+                check=False,
+            )
+            res = subprocess.run(
+                ["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode != 0:
+                # Fallback for older launchctl sessions
+                subprocess.run(["launchctl", "load", "-w", str(plist_path)], check=True)
+            logs.append(f"loaded {plist_path}")
+        return logs
+
+    raise RuntimeError(f"Unsupported OS for schedule install: {system}. Use cron to run '{factory_bin} watch' every minute.")
+
+
+def uninstall_schedule(os_name: str | None = None) -> list[str]:
+    system = (os_name or platform.system()).lower()
+    logs: list[str] = []
+
+    if system == "linux":
+        dest = Path.home() / ".config" / "systemd" / "user"
+        for unit in ("software-factory-watch.timer", "software-factory-retro.timer"):
+            subprocess.run(["systemctl", "--user", "disable", "--now", unit], check=False)
+        for name in (
+            "software-factory-watch.service",
+            "software-factory-watch.timer",
+            "software-factory-retro.service",
+            "software-factory-retro.timer",
+        ):
+            p = dest / name
+            if p.exists():
+                p.unlink()
+                logs.append(f"removed {p}")
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+        return logs
+
+    if system == "darwin":
+        dest = Path.home() / "Library" / "LaunchAgents"
+        uid = str(os.getuid())
+        for label in (MAC_WATCH_LABEL, MAC_RETRO_LABEL):
+            plist_path = dest / f"{label}.plist"
+            subprocess.run(
+                ["launchctl", "bootout", f"gui/{uid}/{label}"],
+                capture_output=True,
+                check=False,
+            )
+            if plist_path.exists():
+                plist_path.unlink()
+                logs.append(f"removed {plist_path}")
+        return logs
+
+    return [f"No managed scheduler for {system} (python {sys.version.split()[0]})"]

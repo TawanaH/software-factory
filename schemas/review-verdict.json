@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ReviewVerdict",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "summary", "findings"],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["clean", "revise"],
+      "description": "Use 'clean' if there are zero blocking findings. Do not invent nitpicks."
+    },
+    "summary": {
+      "type": "string",
+      "description": "1-2 sentence assessment of correctness and minimalism."
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "category", "file", "line", "message", "suggestion"],
+        "properties": {
+          "severity": {
+            "type": "string",
+            "enum": ["blocking", "suggestion"]
+          },
+          "category": {
+            "type": "string",
+            "enum": ["correctness", "bloat", "scope", "tests", "security", "other"]
+          },
+          "file": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "message": {
+            "type": "string"
+          },
+          "suggestion": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}
