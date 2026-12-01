@@ -62,7 +62,13 @@ Closes #<ISSUE>
 If the PR is part of a `blocked_by` chain, include a `## Chain` table and update it on sibling open PRs.
 
 ## 6. Wait for CI
-- Wait for checks to finish:
+- First check whether this repo actually runs CI checks:
+  ```sh
+  ls .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null || true
+  gh pr checks <PR> --repo $REPO 2>&1 || true
+  ```
+- **If the repo has no `.github/workflows` files and `gh pr checks` reports no checks** (and the repo config does not mention external CI), do **not** call `watch_pull_request`—proceed directly to **Ending A**.
+- Otherwise, wait for checks to finish:
   - Inside T3 Code: call `watch_pull_request` and end your turn (you will resume when checks finish).
   - Outside T3 Code (headless CLI): run `gh pr checks <PR> --repo $REPO --watch` (if no checks register within 5 minutes, note that in the PR and proceed).
 - If CI fails due to your change, inspect with `gh run view --log-failed`, fix, re-run preflight, push, and wait again. After **3 failed attempts**, stop with **Ending B**.
