@@ -111,7 +111,7 @@ When woken by the dispatcher with `PR` and unhandled author comment links:
      `gh pr comment $PR --repo $REPO --body "🏭 Fixed in <short hash>: <comment url>"`
 3. If no change is needed, reply in the same place starting with `🏭 ` explaining why.
 4. If unclear or risky, reply with your question and finish with **Ending B**.
-5. Re-run `factory preflight`, wait for CI (step 6), and finish with **Ending A** (commenting `🏭 PR updated: <PR url>`).
+5. Re-run `factory preflight`, wait for CI (step 6), and finish with **Ending A**: comment `🏭 PR updated: <PR url>` on the issue **and** swap its label (`gh issue edit $ISSUE --repo $REPO --remove-label factory:in-progress --add-label factory:pr-open`) before unwatching/settling.
 
 ## Stacked PR Rebase Mode
 When woken by the dispatcher with `OLD_BASE` and `START` after a parent PR was merged:

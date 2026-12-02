@@ -42,6 +42,25 @@ query($owner: String!, $name: String!, $labels: [String!]) {
 }
 """.strip()
 
+LIST_ISSUES_GRAPHQL = """
+query($owner: String!, $name: String!, $label: String!, $states: [IssueState!]) {
+  repository(owner: $owner, name: $name) {
+    issues(states: $states, first: 100, labels: [$label], orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes {
+        number
+        title
+        body
+        author { login }
+        labels(first: 20) { nodes { name } }
+        url
+        updatedAt
+        state
+      }
+    }
+  }
+}
+""".strip()
+
 
 class GitHubError(RuntimeError):
     pass
@@ -130,23 +149,50 @@ class GitHubClient:
         state: str = "open",
         author: str | None = None,
     ) -> list[dict[str, Any]]:
+        owner, name = repo.split("/", 1)
+        state_map = {
+            "open": ["OPEN"],
+            "closed": ["CLOSED"],
+            "all": ["OPEN", "CLOSED"],
+        }
+        states = state_map.get(state.lower(), ["OPEN"])
         args = [
-            "issue",
-            "list",
-            "--repo",
-            repo,
-            "--state",
-            state,
-            "--label",
-            label,
-            "--limit",
-            "100",
-            "--json",
-            "number,title,body,author,labels,url,updatedAt,state",
+            "api",
+            "graphql",
+            "-F",
+            f"owner={owner}",
+            "-F",
+            f"name={name}",
+            "-F",
+            f"label={label}",
+            "-f",
+            f"query={LIST_ISSUES_GRAPHQL}",
         ]
-        if author:
-            args.extend(["--author", author])
-        return self._json(args) or []
+        for st in states:
+            args.extend(["-f", f"states[]={st}"])
+        data = self._json(args) or {}
+        nodes = ((((data.get("data") or {}).get("repository") or {}).get("issues") or {}).get("nodes")) or []
+        out: list[dict[str, Any]] = []
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            login = ((node.get("author") or {}).get("login")) or ""
+            if author and login != author:
+                continue
+            label_nodes = ((node.get("labels") or {}).get("nodes")) or []
+            out.append(
+                {
+                    "number": node.get("number"),
+                    "title": node.get("title") or "",
+                    "body": node.get("body") or "",
+                    "author": {"login": login} if login else None,
+                    "labels": [{"name": str(l.get("name") or "")} for l in label_nodes if isinstance(l, dict)],
+                    "url": node.get("url") or "",
+                    "updatedAt": node.get("updatedAt") or "",
+                    "state": node.get("state") or "",
+                }
+            )
+        return out
 
     def get_issue_api(self, repo: str, issue_num: int) -> dict[str, Any]:
         return self._json(["api", f"repos/{repo}/issues/{issue_num}"]) or {}

@@ -178,6 +178,53 @@ class TestWatcher(unittest.TestCase):
             self.assertTrue((state / "fingerprint").exists())
             self.assertFalse((state / "retries").exists())
 
+    def test_list_issues_uses_graphql_and_filters_author(self) -> None:
+        from factory.github import GitHubClient
+
+        calls: list[list[str]] = []
+
+        class FakeGHClient(GitHubClient):
+            def _json(self, args: list[str]):
+                calls.append(args)
+                return {
+                    "data": {
+                        "repository": {
+                            "issues": {
+                                "nodes": [
+                                    {
+                                        "number": 354,
+                                        "title": "Speed up CI",
+                                        "body": "Body",
+                                        "author": {"login": "alice"},
+                                        "labels": {"nodes": [{"name": "factory:pr-open"}]},
+                                        "url": "https://github.com/org/repo/issues/354",
+                                        "updatedAt": "2026-12-02T17:00:00Z",
+                                        "state": "OPEN",
+                                    },
+                                    {
+                                        "number": 355,
+                                        "title": "Other",
+                                        "body": "",
+                                        "author": {"login": "bob"},
+                                        "labels": {"nodes": [{"name": "factory:pr-open"}]},
+                                        "url": "https://github.com/org/repo/issues/355",
+                                        "updatedAt": "2026-12-02T16:00:00Z",
+                                        "state": "OPEN",
+                                    },
+                                ]
+                            }
+                        }
+                    }
+                }
+
+        gh = FakeGHClient()
+        issues = gh.list_issues("org/repo", "factory:pr-open", state="all", author="alice")
+        self.assertEqual([i["number"] for i in issues], [354])
+        self.assertEqual(issues[0]["labels"], [{"name": "factory:pr-open"}])
+        self.assertIn("graphql", calls[0])
+        self.assertIn("states[]=OPEN", calls[0])
+        self.assertIn("states[]=CLOSED", calls[0])
+
 
 if __name__ == "__main__":
     unittest.main()
