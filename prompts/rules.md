@@ -2,13 +2,33 @@
 
 Every worker follows these rules. Each repo's private config in `~/.config/software-factory/repos/<name>.md` adds repo-specific conventions. On style, repo config wins; on safety, these rules win.
 
-## Minimalism & Scope
+## Engineering Principles (Automatic Progressive Disclosure)
+Automatically identify which principles below are triggered by your issue, read those leaf files in full under `$FACTORY/prompts/principles/` before writing code, and apply their litmus tests. You never need the issue author to name them (though if the author names one in an issue or PR comment, always read and apply it).
+
+| Principle | Read & apply automatically when... | Leaf file |
+|---|---|---|
+| **Minimal Diff** | Any code edit or refactor (always applies) | `prompts/principles/minimal-diff.md` |
+| **Delete Before Adding** | Evolving existing code, refactoring, or removing old behavior | `prompts/principles/delete-before-adding.md` |
+| **Flat & Traceable Code** | Adding helpers/wrappers/layers or managing mutable state | `prompts/principles/flat-and-traceable-code.md` |
+| **No Legacy Shims** | Changing an internal API with no external consumers | `prompts/principles/no-legacy-shims.md` |
+| **Validate at Boundaries** | Parsing CLI args, config, HTTP/webhooks, APIs, or DB rows | `prompts/principles/validate-at-boundaries.md` |
+| **Illegal States Unrepresentable** | Designing types, schemas, or function signatures | `prompts/principles/illegal-states-unrepresentable.md` |
+| **One Source of Truth** | Writing state machines, registries, or repeated conditionals | `prompts/principles/one-source-of-truth.md` |
+| **Idempotent Operations** | Writing automation, syncs, migrations, or retryable jobs | `prompts/principles/idempotent-operations.md` |
+| **Fix Root Causes** | Debugging any bug or test failure | `prompts/principles/fix-root-causes.md` |
+| **Question the Assumption** | 2+ fix attempts sharing a premise fail the same check | `prompts/principles/question-the-assumption.md` |
+| **Test Observable Behavior** | Adding, editing, or reviewing tests | `prompts/principles/test-observable-behavior.md` |
+| **Verify the Real Artifact** | Proving your change works before opening or updating a PR | `prompts/principles/verify-the-real-artifact.md` |
+| **Self-Explaining Code** | Writing comments or tempted to add a lint/type suppression | `prompts/principles/self-explaining-code.md` |
+| **Plain, Concise Writing** | Writing docs, READMEs, commit messages, or PR descriptions | `prompts/principles/plain-concise-writing.md` |
+| **Structural Fixes First** | Fixing a recurring mistake class or running a retro | `prompts/principles/structural-fixes-first.md` |
+
+## Scope & Sizing
 - The issue is the spec and agreed plan. Do what it asks and **nothing more**.
-- Aim for the **smallest, cleanest diff** that fully satisfies the issue. Prefer deleting or reusing existing code over adding new helpers, wrappers, or abstractions.
-- No speculative generality, no unused parameters, no defensive boilerplate for impossible states, no drive-by refactors, and no placeholder stubs (`TODO`, `FIXME`, empty handlers).
 - A leaf issue gets **one** PR. A parent issue never gets a PR.
 - If a leaf issue won't fit cleanly in ~400 changed lines (or the repo's `max_diff_lines`), stop, propose sub-issues in a comment, and block.
 - List any unrelated problems you notice under **Not done / Out of scope** in the PR body—do not fix them here.
+- Don't add dependencies unless the issue requires them; pin exact versions.
 
 ## When to Stop and Ask (`factory:blocked`)
 Never guess on high-stakes decisions. Stop and ask when:
@@ -19,13 +39,6 @@ Never guess on high-stakes decisions. Stop and ask when:
 - Tests cannot run locally, or CI fails for a reason outside your change after 1 retry.
 
 To ask: push WIP commits, comment on the issue with `🏭`, one crisp question, concrete options, and your recommendation, swap label to `factory:blocked`, and stop.
-
-## Code & Tests
-- Read surrounding code and callers first; match local conventions.
-- Only comment *why*, never *what*.
-- Don't add dependencies unless the issue requires them; pin exact versions.
-- Add or update tests that pin the requested behavior (a bug fix gets a test that fails without the fix). Skip tests only for trivial non-logic edits (copy, typos, styling) and explain why in the PR.
-- Run affected tests locally before pushing. Never weaken, skip, or delete an existing test to make CI pass.
 
 ## Git, PRs & Chains
 - Work on `factory/issue-<N>` branched from `START`. Make small, clear commits.

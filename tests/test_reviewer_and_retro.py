@@ -71,14 +71,17 @@ class TestReviewerAndRetro(unittest.TestCase):
             self.assertTrue(res_small.skipped)
             self.assertEqual(len(drv.calls), 0)
 
-            # Larger diff -> calls reviewer
-            (root / "x.py").write_text("\n".join(f"line_{i} = {i}" for i in range(40)) + "\n")
+            # Larger diff with a lint suppression -> calls reviewer and includes preflight static signal
+            lines = [f"line_{i} = {i}" for i in range(40)]
+            lines[5] = "line_5 = 5  # type: ignore"
+            (root / "x.py").write_text("\n".join(lines) + "\n")
             subprocess.run(["git", "-C", str(root), "add", "."], check=True)
             subprocess.run(["git", "-C", str(root), "commit", "-m", "bigger"], check=True, capture_output=True)
             res_big = run_review(root, "main", cfg, drv, telemetry=tel)
             self.assertFalse(res_big.skipped)
             self.assertTrue(res_big.is_clean)
             self.assertEqual(len(drv.calls), 1)
+            self.assertIn("Lint/type suppressions added", drv.calls[0]["prompt"])
 
     def test_retro_skips_quiet_day_and_sanitizes_factory_section(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

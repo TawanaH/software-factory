@@ -82,6 +82,28 @@ class TestPreflight(unittest.TestCase):
             self.assertFalse(report.ok)
             self.assertTrue(any("AI attribution" in e for e in report.errors))
 
+    def test_preflight_warns_on_lint_and_type_suppressions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._init_repo(root)
+            git(root, "checkout", "-b", "factory/issue-4")
+            (root / "app.py").write_text(
+                "def add(a, b):\n    return a + b  # type: ignore\n",
+                encoding="utf-8",
+            )
+            (root / "ui.ts").write_text(
+                "// @ts-ignore\n// eslint-disable-next-line no-any\nexport const x: any = 1;\n",
+                encoding="utf-8",
+            )
+            git(root, "add", ".")
+            git(root, "commit", "-m", "Add suppressions")
+
+            report = run_preflight(root, "main", FactoryConfig(), run_commands=False)
+            self.assertTrue(report.ok)
+            self.assertEqual(len(report.suppressions), 3)
+            self.assertTrue(any("suppression" in w.lower() for w in report.warnings))
+            self.assertIn("Lint/type suppressions added", report.render_markdown())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,9 +32,9 @@ For each repo the user wants the factory to work on:
    - `repo`, `base_branch`, `local_clone`, `t3_project` (if using T3), `merge_method`
    - `branch_protection`, `require_human_approval`, `auto_merge_on_lgtm`
    - `protected_paths` (e.g., `infra/`, `auth/`, migrations)
-   - `preflight_commands` (fast lint/typecheck/unit-test commands)
+   - `preflight_commands` (fast typecheck, lint, unit-test, and E2E/smoke commands; if the repo lacks a linter, typechecker, or smoke suite, flag that to the user using the checklist in `templates/repo.example.md`)
    - `cleanup_commands` (if parallel test DBs/containers need cleanup)
-   - Repo-specific conventions & escalation rules
+   - Repo-specific conventions & escalation rules (delete the onboarding checklist section from the copied repo config once done so worker context stays lean)
 3. Create the GitHub labels:
    ```sh
    ./bin/factory setup-labels <owner/name>

@@ -33,6 +33,17 @@ AI_ATTRIBUTION_PATTERNS = [
     re.compile(r"co-authored-by:.*(?:claude|anthropic|noreply@anthropic|codex|openai|gemini|copilot)", re.IGNORECASE),
 ]
 
+LINT_SUPPRESSION_PATTERNS = [
+    re.compile(r"@ts-ignore\b"),
+    re.compile(r"@ts-expect-error\b"),
+    re.compile(r"\beslint-disable(?:-next-line|-line)?\b"),
+    re.compile(r"#\s*type:\s*ignore\b"),
+    re.compile(r"#\s*noqa\b"),
+    re.compile(r"#\s*pylint:\s*disable="),
+    re.compile(r"#\[allow\("),
+    re.compile(r"//\s*nolint\b"),
+]
+
 DEPENDENCY_FILES = {
     "package.json",
     "package-lock.json",
@@ -75,6 +86,7 @@ class PreflightReport:
     lines_deleted: int
     max_diff_lines: int
     stubs: list[StubFinding] = field(default_factory=list)
+    suppressions: list[StubFinding] = field(default_factory=list)
     dependency_files_touched: list[str] = field(default_factory=list)
     command_checks: list[CommandCheck] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -98,6 +110,7 @@ class PreflightReport:
             "total_changed_lines": self.total_changed_lines,
             "max_diff_lines": self.max_diff_lines,
             "stubs": [{"file": s.file, "line": s.line_preview} for s in self.stubs],
+            "suppressions": [{"file": s.file, "line": s.line_preview} for s in self.suppressions],
             "dependency_files_touched": self.dependency_files_touched,
             "command_checks": [
                 {
@@ -130,6 +143,10 @@ class PreflightReport:
         if self.stubs:
             lines.append(f"- **Stub markers detected:** {len(self.stubs)}")
             for s in self.stubs[:10]:
+                lines.append(f"  - `{s.file}`: `{s.line_preview}`")
+        if self.suppressions:
+            lines.append(f"- **Lint/type suppressions added:** {len(self.suppressions)}")
+            for s in self.suppressions[:10]:
                 lines.append(f"  - `{s.file}`: `{s.line_preview}`")
         if self.warnings:
             for w in self.warnings:
@@ -176,7 +193,9 @@ def compute_diff_stats(cwd: Path, base_ref: str) -> tuple[list[str], int, int]:
     return files, added, deleted
 
 
-def scan_added_stubs(cwd: Path, base_ref: str) -> list[StubFinding]:
+def _scan_added_diff_lines(
+    cwd: Path, base_ref: str, patterns: list[re.Pattern[str]]
+) -> list[StubFinding]:
     res = subprocess.run(
         ["git", "-C", str(cwd), "diff", "-U0", f"{base_ref}...HEAD"],
         capture_output=True,
@@ -192,9 +211,17 @@ def scan_added_stubs(cwd: Path, base_ref: str) -> list[StubFinding]:
         if not line.startswith("+") or line.startswith("+++"):
             continue
         content = line[1:]
-        if any(pat.search(content) for pat in STUB_PATTERNS):
+        if any(pat.search(content) for pat in patterns):
             findings.append(StubFinding(file=current_file, line_preview=content.strip()[:120]))
     return findings
+
+
+def scan_added_stubs(cwd: Path, base_ref: str) -> list[StubFinding]:
+    return _scan_added_diff_lines(cwd, base_ref, STUB_PATTERNS)
+
+
+def scan_lint_suppressions(cwd: Path, base_ref: str) -> list[StubFinding]:
+    return _scan_added_diff_lines(cwd, base_ref, LINT_SUPPRESSION_PATTERNS)
 
 
 def scan_commit_attributions(cwd: Path, base_ref: str) -> list[str]:
@@ -231,6 +258,7 @@ def run_preflight(
     )
 
     stubs = scan_added_stubs(cwd, base_ref)
+    suppressions = scan_lint_suppressions(cwd, base_ref)
     dep_files = [f for f in files if Path(f).name in DEPENDENCY_FILES]
     attribution_commits = scan_commit_attributions(cwd, base_ref)
 
@@ -251,6 +279,12 @@ def run_preflight(
             errors.append(msg)
         else:
             warnings.append(msg)
+
+    if suppressions:
+        warnings.append(
+            f"Added {len(suppressions)} lint/type suppression(s). "
+            "Keep only style-only ignores; fix correctness or safety warnings at the root cause."
+        )
 
     if attribution_commits:
         errors.append(
@@ -285,6 +319,7 @@ def run_preflight(
         lines_deleted=deleted,
         max_diff_lines=max_lines,
         stubs=stubs,
+        suppressions=suppressions,
         dependency_files_touched=dep_files,
         command_checks=checks,
         errors=errors,

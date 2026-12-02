@@ -251,6 +251,31 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_principles(args: argparse.Namespace) -> int:
+    principles_dir = factory_root() / "prompts" / "principles"
+    if not principles_dir.exists():
+        print("No principles directory found.", file=sys.stderr)
+        return 1
+    if args.name:
+        slug = args.name.strip().lower().replace(" ", "-").removesuffix(".md")
+        target = principles_dir / f"{slug}.md"
+        if not target.exists():
+            available = ", ".join(p.stem for p in sorted(principles_dir.glob("*.md")))
+            print(f"Unknown principle '{args.name}'. Available: {available}", file=sys.stderr)
+            return 1
+        print(target.read_text(encoding="utf-8").rstrip())
+        return 0
+
+    for path in sorted(principles_dir.glob("*.md")):
+        first_heading = path.stem
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("# "):
+                first_heading = line[2:].strip()
+                break
+        print(f"{path.stem:32s} {first_heading}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="factory",
@@ -320,6 +345,10 @@ def build_parser() -> argparse.ArgumentParser:
     st = sub.add_parser("status", help="Show factory config and recent telemetry summary")
     st.add_argument("--days", type=int, default=7, help="Telemetry lookback days (default: 7)")
     st.set_defaults(func=cmd_status)
+
+    pr = sub.add_parser("principles", help="List built-in engineering principles or print one by slug")
+    pr.add_argument("name", nargs="?", default="", help="Optional principle slug (e.g. minimal-diff)")
+    pr.set_defaults(func=cmd_principles)
 
     return p
 

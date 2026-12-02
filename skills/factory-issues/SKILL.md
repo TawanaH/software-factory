@@ -23,9 +23,10 @@ Size each leaf issue for **one minimal PR** (roughly <= 400 changed lines). If u
 - **Leaf sub-issues:** one PR each. Independent sub-issues run in parallel as standalone PRs.
 - **Chains:** link dependent sub-issues with GitHub's `blocked_by` relationship. The factory automatically stacks their PRs, retargets downstream PRs on merge, and rebases after squash-merges.
 
-## Choosing Model Tier
+## Choosing Model Tier & Principles
 - Default (`factory`): uses the standard `worker` model (fast, cost-effective).
 - Add `factory:complex` alongside `factory` only for tricky architecture, subtle concurrency, or multi-file refactors that warrant the stronger `worker_complex` model.
+- Workers automatically pick up applicable engineering principles from `prompts/rules.md` (and `prompts/principles/`). You do not need to name principles in issues, though you can optionally mention one in an issue or PR comment to steer a specific decision.
 
 ## Creating Issues (Owner Account Only)
 The dispatcher only picks up issues authored by the authenticated `gh` user.

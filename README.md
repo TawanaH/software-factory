@@ -41,12 +41,12 @@ GitHub Issues & PRs
 
 ## Why This Design?
 
-- **Zero tokens wasted on plumbing:** Watching, dispatching, merging, cleaning up, and retargeting chains are 100% deterministic Python (stdlib only—no `npm install`, no `pip install`).
-- **Minimal PRs, no AI slop:** Workers must pass a mechanical preflight gate (diff budget, stub detector, repo checks) *and* a fresh-context/cross-model minimalist reviewer that actively flags deletable bloat before you ever see the PR.
-- **Quota-smart model tiering:** Default to a fast mid-tier worker (`Sonnet`), opt in to a stronger model (`Opus`) only on `factory:complex` issues, and optionally offload independent review to a second provider (e.g., Gemini on Google AI Pro) to break model monoculture and stretch a single Claude plan.
-- **Safe across personal & work machines:** Private repo configs and machine-specific model profiles live in `~/.config/software-factory/`—never committed to this repo. Pull updates cleanly at work or home with zero conflicts or leaks.
+- **Zero tokens wasted on plumbing:** Watching, dispatching, merging, cleaning up, and retargeting chains are deterministic Python (stdlib only—no `npm install`, no `pip install`).
+- **Minimal PRs, no AI slop:** Workers automatically apply 15 built-in engineering principles (`prompts/principles/`) via progressive disclosure, pass a mechanical preflight gate (diff budget, stub & AI-attribution blocker, lint/type suppression detector, repo checks), and clear a fresh-context/cross-model minimalist reviewer that audits code bloat, comments, tests, and plain prose before you see the PR.
+- **Quota-smart model tiering:** Default to a mid-tier worker (`Sonnet`), opt in to a stronger model (`Opus`) only on `factory:complex` issues, and optionally offload independent review to a second provider (e.g., Gemini on Google AI Pro) to break model monoculture and stretch a single Claude plan.
+- **Safe across personal & work machines:** Private repo configs and machine-specific model profiles live in `~/.config/software-factory/`—never committed to this repo. Pull updates cleanly at work or home with zero conflicts or leaks. The repo template (`templates/repo.example.md`) also includes a checklist for making any repo factory-ready (strict typechecking, fast linters, behavioral tests, and E2E/smoke suites).
 - **Cross-platform & ADE-agnostic:** Runs on **macOS** (`launchd`) and **Linux** (`systemd --user`), with **[T3 Code](docs/T3_CODE.md)** as a first-class runtime plus built-in drivers for **Claude Code CLI**, **Codex CLI**, and **any custom ADE** ([docs/OTHER_ADES.md](docs/OTHER_ADES.md)).
-- **Self-improving without rule bloat:** A daily retro inspects only days with activity, focuses on where *you* had to intervene, prefers mechanical checks over prose rules, and keeps private repo notes strictly separate from sanitized factory proposals.
+- **Self-improving without rule bloat:** A daily retro inspects only days with activity, fixes recurring mistake classes at the highest structural level (Architecture → Types/Lint/Preflight → Tests → Prompt Rules last), prunes obsolete rules, and keeps private repo notes strictly separate from sanitized factory proposals.
 
 ---
 
@@ -116,6 +116,7 @@ cp ~/.config/software-factory/repos/example.example.md \
 | `factory review --repo <name> --issue <N> --base <branch>` | Run independent fresh-context / cross-model review |
 | `factory retro [--days 1] [--dry-run] [--open-issue]` | Run the daily self-improving retro (0 tokens on quiet days) |
 | `factory status [--days 7]` | Show active config and recent first-pass LGTM telemetry |
+| `factory principles [slug]` | List built-in engineering principles or print one in full |
 
 ---
 

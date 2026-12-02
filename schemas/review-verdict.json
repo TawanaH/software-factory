@@ -27,7 +27,7 @@
           },
           "category": {
             "type": "string",
-            "enum": ["correctness", "bloat", "scope", "tests", "security", "other"]
+            "enum": ["correctness", "bloat", "comments", "prose", "scope", "tests", "security", "other"]
           },
           "file": {
             "type": "string"

@@ -51,7 +51,7 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(len(repo.protected_paths), 1)
         self.assertEqual(repo.protected_paths[0].path_prefix, "infra/")
         self.assertEqual(repo.protected_paths[0].reviewer, "@infra-team")
-        self.assertEqual(repo.preflight_commands, ["npm run lint", "npm test"])
+        self.assertEqual(repo.preflight_commands, ["npm run typecheck", "npm run lint", "npm test"])
 
     def test_load_repo_configs_ignores_examples(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

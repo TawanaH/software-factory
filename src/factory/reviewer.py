@@ -17,7 +17,7 @@ from typing import Any
 from .config import FactoryConfig, RepoConfig, factory_root
 from .drivers import BaseDriver
 from .github import GitHubClient
-from .preflight import compute_diff_stats, resolve_base_ref
+from .preflight import compute_diff_stats, resolve_base_ref, run_preflight
 from .telemetry import TelemetryStore
 
 MAX_DIFF_CHARS = 80_000
@@ -115,11 +115,30 @@ def run_review(
     rules_text = rules_path.read_text(encoding="utf-8") if rules_path.exists() else ""
     repo_text = repo.body if repo else ""
 
+    # Run zero-token static diff scan so the reviewer immediately sees flagged suppressions,
+    # stubs, dependency touches, or budget warnings.
+    preflight_report = run_preflight(cwd=cwd, base=base, config=config, repo=repo, run_commands=False)
+    preflight_notes: list[str] = []
+    if preflight_report.suppressions:
+        preflight_notes.append(
+            "Lint/type suppressions added (audit each against the keep-list):\n"
+            + "\n".join(f"- `{s.file}`: `{s.line_preview}`" for s in preflight_report.suppressions[:15])
+        )
+    if preflight_report.dependency_files_touched:
+        preflight_notes.append(
+            "Dependency manifests touched: "
+            + ", ".join(f"`{f}`" for f in preflight_report.dependency_files_touched)
+        )
+    if preflight_report.warnings:
+        preflight_notes.append("Warnings:\n" + "\n".join(f"- {w}" for w in preflight_report.warnings))
+    preflight_section = "\n\n".join(preflight_notes) if preflight_notes else "(none)"
+
     full_prompt = (
         f"{reviewer_instructions}\n\n"
         f"---\n## Global Factory Rules\n{rules_text}\n\n"
         f"---\n## Repo Conventions\n{repo_text or '(none)'}\n\n"
         f"---\n## Issue Spec\n{issue_section}\n\n"
+        f"---\n## Preflight Static Signals\n{preflight_section}\n\n"
         f"---\n## Diff Stats\n"
         f"Base: `{base_ref}` | Files: {len(files)} | +{added} / -{deleted} lines "
         f"(budget: {repo.max_diff_lines if (repo and repo.max_diff_lines) else config.review.max_diff_lines})\n\n"
