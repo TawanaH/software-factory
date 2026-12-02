@@ -65,6 +65,10 @@ class BaseDriver(ABC):
     ) -> str:
         """Run a synchronous, fresh-context agent turn (used by reviewer and retro)."""
 
+    def archive_issue_threads(self, repo: RepoConfig, issue_num: int) -> list[str]:
+        """Archive finished ADE threads for an issue once its PR is merged or closed."""
+        return []
+
 
 def worktree_path_for(state_dir: Path, repo: RepoConfig, issue_num: int) -> Path:
     slug = repo.name.replace("/", "-")

@@ -24,6 +24,7 @@ class MockDriver:
         self.existing: dict[str, str] = {}
         self.launched: list[dict[str, Any]] = []
         self.sent: list[dict[str, Any]] = []
+        self.archived: list[tuple[str, int]] = []
         self.fail_launch = False
 
     def is_available(self) -> tuple[bool, str]:
@@ -68,6 +69,10 @@ class MockDriver:
     ) -> str:
         self.sent.append({"ref": worker_ref, "prompt": prompt, "model": model.model})
         return worker_ref
+
+    def archive_issue_threads(self, repo: RepoConfig, issue_num: int) -> list[str]:
+        self.archived.append((repo.name, issue_num))
+        return [f"t-{issue_num}"]
 
 
 class MockGH:
@@ -248,6 +253,7 @@ class TestDispatcher(unittest.TestCase):
             self.assertEqual(gh.retargeted, [(201, "main")])
             self.assertEqual(gh.deleted_branches, ["factory/issue-20"])
             self.assertEqual(gh.closed_issues, [20])
+            self.assertEqual(drv.archived, [("acme/app", 20)])
             self.assertEqual(len(drv.launched), 1)
             self.assertEqual(drv.launched[0]["issue"], 21)
             self.assertIn("OLD_BASE=factory/issue-20", drv.launched[0]["prompt"])

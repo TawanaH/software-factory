@@ -450,6 +450,10 @@ class Dispatcher:
                     f"{BOT_PREFIX} Merged in #{pr_num} into `{pr_base}`.",
                 )
 
+            archived = self.driver.archive_issue_threads(repo, num)
+            if archived:
+                actions.append(f"archived-threads {repo.name}#{num} ({len(archived)})")
+
             actions.append(f"cleaned {repo.name}#{num} (PR #{pr_num} {pr_state.lower()})")
 
         return actions, in_progress_count

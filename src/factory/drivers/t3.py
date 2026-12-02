@@ -67,22 +67,58 @@ class T3Driver(BaseDriver):
         return False, stderr or "T3 Code server is not running"
 
     def find_worker(self, repo: RepoConfig, title: str) -> str | None:
+        matches = self._find_threads_by_titles(repo, {title})
+        return matches[0] if matches else None
+
+    def _find_threads_by_titles(self, repo: RepoConfig, titles: set[str]) -> list[str]:
         project = self._project_arg(repo)
         res = self._run(["thread", "list", "--project", project, "--json"], check=False)
         if res.returncode != 0 or not res.stdout.strip():
-            return None
+            return []
         try:
             threads = json.loads(res.stdout)
         except json.JSONDecodeError:
-            return None
+            return []
         if not isinstance(threads, list):
-            return None
+            return []
+        found: list[str] = []
         for thread in threads:
-            if isinstance(thread, dict) and thread.get("title") == title:
+            if not isinstance(thread, dict):
+                continue
+            if thread.get("archived"):
+                continue
+            if thread.get("title") in titles:
                 tid = thread.get("threadId") or thread.get("id")
                 if tid:
-                    return str(tid)
-        return None
+                    found.append(str(tid))
+        return found
+
+    def archive_issue_threads(self, repo: RepoConfig, issue_num: int) -> list[str]:
+        titles = {f"factory {repo.name}#{issue_num}", f"factory review {repo.name}#{issue_num}"}
+        thread_ids = self._find_threads_by_titles(repo, titles)
+        if not thread_ids:
+            return []
+        project = self._project_arg(repo)
+        id_lines = "\n".join(f"- {tid}" for tid in thread_ids)
+        prompt = (
+            f"PR for {repo.name}#{issue_num} is finished. Archive each T3 thread below by calling "
+            "`t3_thread_organize` with `action: \"archive\"` and the exact `threadId`, then archive "
+            "this cleanup thread itself (`t3_thread_organize` with `action: \"archive\"`, omitting `threadId`), "
+            "and reply `DONE`.\n\n"
+            f"Thread IDs to archive:\n{id_lines}\n"
+        )
+        args = [
+            "thread",
+            "start",
+            "--title",
+            f"factory archive {repo.name}#{issue_num}",
+            *self._model_flags(self.config.retro_model),
+            "--json",
+            project,
+            "-",
+        ]
+        res = self._run(args, stdin_text=prompt, check=False)
+        return thread_ids if res.returncode == 0 else []
 
     def _model_flags(self, model: ModelConfig) -> list[str]:
         flags: list[str] = []

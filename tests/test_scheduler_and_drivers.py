@@ -47,6 +47,43 @@ class TestSchedulerAndDrivers(unittest.TestCase):
         self.assertEqual(_extract_thread_id('{"threadId":"thr_123"}'), "thr_123")
         self.assertEqual(_extract_one_shot_output('{"output":{"verdict":"clean"}}'), '{"verdict": "clean"}')
 
+    def test_t3_driver_archives_matching_worker_and_review_threads(self) -> None:
+        calls: list[tuple[list[str], str | None]] = []
+
+        class FakeT3(T3Driver):
+            def _run(self, args: list[str], stdin_text: str | None = None, check: bool = True):
+                calls.append((args, stdin_text))
+                if args[:2] == ["thread", "list"]:
+                    out = (
+                        '[{"threadId":"t-worker","title":"factory acme/app#7","archived":false},'
+                        '{"threadId":"t-rev","title":"factory review acme/app#7","archived":false},'
+                        '{"threadId":"t-other","title":"factory acme/app#8","archived":false},'
+                        '{"threadId":"t-old","title":"factory acme/app#7","archived":true}]'
+                    )
+                    return subprocess.CompletedProcess(args, 0, out, "")
+                return subprocess.CompletedProcess(args, 0, '{"threadId":"t-archiver"}', "")
+
+        cfg = FactoryConfig(
+            retro_model=ModelConfig(provider="antigravity", model="gemini-4-neon", options={"thought_level": "medium"})
+        )
+        repo = RepoConfig(name="acme/app", file_path=Path("/tmp/app.md"), t3_project="proj-1")
+        drv = FakeT3(cfg)
+
+        archived = drv.archive_issue_threads(repo, 7)
+        self.assertEqual(archived, ["t-worker", "t-rev"])
+        self.assertEqual(len(calls), 2)
+        start_args, start_prompt = calls[1]
+        self.assertEqual(start_args[:4], ["thread", "start", "--title", "factory archive acme/app#7"])
+        self.assertIn("gemini-4-neon", start_args)
+        self.assertIn("t-worker", start_prompt or "")
+        self.assertIn("t-rev", start_prompt or "")
+        self.assertNotIn("t-other", start_prompt or "")
+
+        # No matching threads -> 0 tokens (only thread list, no thread start)
+        calls.clear()
+        self.assertEqual(drv.archive_issue_threads(repo, 99), [])
+        self.assertEqual(len(calls), 1)
+
     def test_command_driver_one_shot(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = FactoryConfig(
