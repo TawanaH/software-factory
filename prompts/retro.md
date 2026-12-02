@@ -32,3 +32,8 @@ Produce clean, plain Markdown with these exact sections:
 ## Factory-wide proposals
 - Sanitized, concrete proposals for `software-factory` (preferring structural/preflight fixes over prompt prose, plus any obsolete prompt rules to delete). Write "None." if none.
 ```
+
+## T3 Code Thread Hygiene (if running inside T3 Code)
+After writing your Markdown report:
+1. Archive any completed `factory review ...` threads and any settled `factory <repo>#<N>` threads whose GitHub PR is already merged or closed (`t3_thread_list` with `allProjects: true`, then `t3_thread_organize` with `action: "archive"`).
+2. Settle your own retro thread (`t3_thread_organize` with `action: "settle"`, no `threadId`).

@@ -85,14 +85,19 @@ If the PR is part of a `blocked_by` chain, include a `## Chain` table and update
 gh issue comment $ISSUE --repo $REPO --body "🏭 PR ready: <PR url>"
 gh issue edit $ISSUE --repo $REPO --remove-label factory:in-progress --add-label factory:pr-open
 ```
-Run any repo `cleanup_commands`. If inside T3 Code, unwatch the PR and settle your own thread (`t3_thread_organize`, `action: "settle"`). End with: `DONE <PR url>`.
+Run any repo `cleanup_commands`. If inside T3 Code:
+1. Unwatch the PR.
+2. Archive any review threads you spawned for this issue (`t3_thread_list` with `titleContains: "factory review $REPO#$ISSUE"`, then `t3_thread_organize` with `action: "archive"` on exact matches).
+3. Settle your own thread (`t3_thread_organize`, `action: "settle"`, no `threadId`).
+
+End with: `DONE <PR url>`.
 
 ## Ending B: Blocked
 Push any WIP commits so a resumed run starts from your latest work. Comment on the issue starting with `🏭 ` containing one specific question, options, and your recommendation:
 ```sh
 gh issue edit $ISSUE --repo $REPO --remove-label factory:in-progress --add-label factory:blocked
 ```
-Run repo `cleanup_commands`, settle your thread if in T3 Code, and end with: `BLOCKED <issue url>`.
+Run repo `cleanup_commands`. If inside T3 Code, archive any `factory review $REPO#$ISSUE` threads and settle your own thread (`t3_thread_organize`, `action: "settle"`). End with: `BLOCKED <issue url>`.
 
 ---
 
