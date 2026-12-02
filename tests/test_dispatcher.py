@@ -319,6 +319,22 @@ class TestDispatcher(unittest.TestCase):
             self.assertIn("https://gh/c3", drv.launched[0]["prompt"])
             self.assertNotIn("https://gh/c1", drv.launched[0]["prompt"])
 
+    def test_pickup_respects_allowed_authors_for_team_repos(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = RepoConfig(
+                name="org/team-repo",
+                file_path=Path(tmp) / "team.md",
+                allowed_authors=["teammate"],
+            )
+            d, gh, drv, _ = self._make(tmp, repo=repo)
+            gh.issues_by_label["factory"] = [
+                {"number": 7, "body": "From teammate", "author": {"login": "teammate"}, "labels": [{"name": "factory"}]},
+                {"number": 8, "body": "From stranger", "author": {"login": "stranger"}, "labels": [{"name": "factory"}]},
+                {"number": 9, "body": "From owner", "author": {"login": "tawana"}, "labels": [{"name": "factory"}]},
+            ]
+            d.run()
+            self.assertEqual([x["issue"] for x in drv.launched], [7, 9])
+
 
 if __name__ == "__main__":
     unittest.main()

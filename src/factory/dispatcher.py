@@ -568,17 +568,28 @@ class Dispatcher:
     # ------------------------------------------------------------------
     # 4. Unblock answered issues
     # ------------------------------------------------------------------
+    @staticmethod
+    def _trusted_authors(repo: RepoConfig, owner: str) -> set[str]:
+        return {owner, *repo.allowed_authors}
+
     def _unblock_answered(
         self, repo: RepoConfig, owner: str, in_progress_count: int
     ) -> tuple[list[str], int]:
         actions: list[str] = []
-        blocked = self.gh.list_issues(repo.name, self.labels["blocked"], state="open", author=owner)
+        trusted = self._trusted_authors(repo, owner)
+        author_filter = None if repo.allowed_authors else owner
+        blocked = self.gh.list_issues(
+            repo.name, self.labels["blocked"], state="open", author=author_filter
+        )
         for issue in sorted(blocked, key=lambda i: int(i["number"])):
             if in_progress_count >= self.config.max_workers:
                 break
+            issue_author = ((issue.get("author") or {}).get("login")) or owner
+            if repo.allowed_authors and issue_author not in trusted:
+                continue
             num = int(issue["number"])
             comments = self.gh.list_issue_comments(repo.name, num)
-            if not self._has_owner_reply_after_bot(comments, owner):
+            if not self._has_owner_reply_after_bot(comments, trusted):
                 continue
 
             start_branch = self._resolve_start_for_existing(repo, issue)
@@ -614,7 +625,8 @@ class Dispatcher:
         return actions, in_progress_count
 
     @staticmethod
-    def _has_owner_reply_after_bot(comments: list[dict[str, Any]], owner: str) -> bool:
+    def _has_owner_reply_after_bot(comments: list[dict[str, Any]], trusted_authors: set[str] | str) -> bool:
+        allowed = {trusted_authors} if isinstance(trusted_authors, str) else trusted_authors
         ordered = sorted(comments, key=lambda c: int(c.get("id", 0)))
         last_bot_idx = -1
         for idx, c in enumerate(ordered):
@@ -622,7 +634,7 @@ class Dispatcher:
                 last_bot_idx = idx
         for c in ordered[last_bot_idx + 1 :]:
             author = ((c.get("user") or {}).get("login")) or ""
-            if author == owner and not is_bot_comment(c.get("body")):
+            if author in allowed and not is_bot_comment(c.get("body")):
                 return True
         return False
 
@@ -770,12 +782,17 @@ class Dispatcher:
         self, repo: RepoConfig, owner: str, in_progress_count: int
     ) -> tuple[list[str], int]:
         actions: list[str] = []
+        trusted = self._trusted_authors(repo, owner)
+        author_filter = None if repo.allowed_authors else owner
         candidates = self.gh.list_issues(
-            repo.name, self.labels["queue"], state="open", author=owner
+            repo.name, self.labels["queue"], state="open", author=author_filter
         )
         for issue in sorted(candidates, key=lambda i: int(i["number"])):
             if in_progress_count >= self.config.max_workers:
                 break
+            issue_author = ((issue.get("author") or {}).get("login")) or ""
+            if repo.allowed_authors and issue_author not in trusted:
+                continue
             num = int(issue["number"])
 
             # Skip parent issues (those with sub-issues).

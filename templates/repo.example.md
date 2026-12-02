@@ -8,6 +8,7 @@ branch_protection: false
 require_human_approval: false
 auto_merge_on_lgtm: true
 max_diff_lines: 400
+allowed_authors: []
 protected_paths:
   - infra/: @infra-team
 preflight_commands:

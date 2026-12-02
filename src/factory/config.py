@@ -181,6 +181,7 @@ class RepoConfig:
     max_diff_lines: int | None = None
     preflight_commands: list[str] = field(default_factory=list)
     cleanup_commands: list[str] = field(default_factory=list)
+    allowed_authors: list[str] = field(default_factory=list)
     protected_paths: list[PathReviewerRule] = field(default_factory=list)
     body: str = ""
 
@@ -237,6 +238,8 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
 
 
 def _parse_scalar(val: str) -> Any:
+    if val == "[]":
+        return []
     if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
         return val[1:-1]
     low = val.lower()
@@ -311,6 +314,7 @@ def load_repo_config(path: Path) -> RepoConfig:
         max_diff_lines=max_diff_int,
         preflight_commands=[str(c) for c in (meta.get("preflight_commands") or [])],
         cleanup_commands=[str(c) for c in (meta.get("cleanup_commands") or [])],
+        allowed_authors=[str(a).strip() for a in (meta.get("allowed_authors") or []) if str(a).strip()],
         protected_paths=protected_paths,
         body=body,
     )
