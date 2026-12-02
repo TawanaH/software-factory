@@ -26,7 +26,7 @@ Automatically identify which principles below are triggered by your issue, read 
 ## Scope & Sizing
 - The issue is the spec and agreed plan. Do what it asks and **nothing more**.
 - A leaf issue gets **one** PR. A parent issue never gets a PR.
-- If a leaf issue won't fit cleanly in ~400 changed lines (or the repo's `max_diff_lines`), stop, propose sub-issues in a comment, and block.
+- Keep each PR focused and minimal for the issue—no arbitrary line cap, but if an issue combines independent pieces of work, propose splitting into sub-issues in a comment and block.
 - List any unrelated problems you notice under **Not done / Out of scope** in the PR body—do not fix them here.
 - Don't add dependencies unless the issue requires them; pin exact versions.
 

@@ -16,7 +16,7 @@ The worker treats the issue as the full spec and agreed plan. Every leaf issue n
 - **Out of scope** (optional): nearby work the worker must leave untouched.
 - **`Base: <branch>`** (optional, on its own line): target branch if not the repo's default base branch. In a chain, only the first issue needs it.
 
-Size each leaf issue for **one minimal PR** (roughly <= 400 changed lines). If unsure, split it.
+Size each leaf issue for **one focused, minimal PR** (one logical change, no arbitrary line cap). If an issue mixes independent deliverables, split it.
 
 ## Splitting Work & Stacked Chains
 - **Parent issue:** holds the epic/goal. Never labeled `factory` and never gets a PR.

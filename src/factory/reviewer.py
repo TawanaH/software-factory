@@ -116,7 +116,7 @@ def run_review(
     repo_text = repo.body if repo else ""
 
     # Run zero-token static diff scan so the reviewer immediately sees flagged suppressions,
-    # stubs, dependency touches, or budget warnings.
+    # stubs, or dependency touches.
     preflight_report = run_preflight(cwd=cwd, base=base, config=config, repo=repo, run_commands=False)
     preflight_notes: list[str] = []
     if preflight_report.suppressions:
@@ -140,8 +140,7 @@ def run_review(
         f"---\n## Issue Spec\n{issue_section}\n\n"
         f"---\n## Preflight Static Signals\n{preflight_section}\n\n"
         f"---\n## Diff Stats\n"
-        f"Base: `{base_ref}` | Files: {len(files)} | +{added} / -{deleted} lines "
-        f"(budget: {repo.max_diff_lines if (repo and repo.max_diff_lines) else config.review.max_diff_lines})\n\n"
+        f"Base: `{base_ref}` | Files: {len(files)} | +{added} / -{deleted} lines\n\n"
         f"```diff\n{diff_text}\n```\n\n"
         "Respond ONLY with valid JSON matching the review-verdict schema."
     )

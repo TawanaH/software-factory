@@ -38,7 +38,6 @@
     "enabled": true,
     "max_rounds": 2,
     "skip_max_lines": 25,
-    "max_diff_lines": 400,
     "block_on_stubs": true
   },
   "retro": {

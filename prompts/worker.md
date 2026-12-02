@@ -32,7 +32,7 @@ Run:
 ```sh
 "$FACTORY/bin/factory" preflight --repo "$REPO" --base "$START"
 ```
-Fix every blocking failure (failing commands, stub markers, AI attribution in commits). Resolve any lint/type suppression warnings unless justified by the keep-list in `self-explaining-code.md`, and trim bloat if you exceeded the diff budget. Save the printed **Verification & Diff Summary** for your PR description.
+Fix every blocking failure (failing commands, stub markers, AI attribution in commits). Resolve any lint/type suppression warnings unless justified by the keep-list in `self-explaining-code.md`. Save the printed **Verification & Diff Summary** for your PR description.
 
 ## 4. Independent Minimalist Review Gate (Max 2 Rounds)
 Run the fresh-context / cross-model reviewer:

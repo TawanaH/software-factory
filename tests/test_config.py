@@ -47,7 +47,6 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(repo.merge_method, "squash")
         self.assertFalse(repo.branch_protection)
         self.assertTrue(repo.auto_merge_on_lgtm)
-        self.assertEqual(repo.max_diff_lines, 400)
         self.assertEqual(len(repo.protected_paths), 1)
         self.assertEqual(repo.protected_paths[0].path_prefix, "infra/")
         self.assertEqual(repo.protected_paths[0].reviewer, "@infra-team")

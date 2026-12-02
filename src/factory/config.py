@@ -68,7 +68,6 @@ class ReviewConfig:
     enabled: bool = True
     max_rounds: int = 2
     skip_max_lines: int = 25
-    max_diff_lines: int = 400
     block_on_stubs: bool = True
 
     @classmethod
@@ -79,7 +78,6 @@ class ReviewConfig:
             enabled=bool(data.get("enabled", True)),
             max_rounds=int(data.get("max_rounds", 2)),
             skip_max_lines=int(data.get("skip_max_lines", 25)),
-            max_diff_lines=int(data.get("max_diff_lines", 400)),
             block_on_stubs=bool(data.get("block_on_stubs", True)),
         )
 
@@ -178,7 +176,6 @@ class RepoConfig:
     branch_protection: bool = False
     require_human_approval: bool = False
     auto_merge_on_lgtm: bool = True
-    max_diff_lines: int | None = None
     preflight_commands: list[str] = field(default_factory=list)
     cleanup_commands: list[str] = field(default_factory=list)
     allowed_authors: list[str] = field(default_factory=list)
@@ -301,9 +298,6 @@ def load_repo_config(path: Path) -> RepoConfig:
     if merge_method not in {"merge", "squash", "rebase"}:
         raise ValueError(f"Invalid merge_method '{merge_method}' in {path}")
 
-    max_diff = meta.get("max_diff_lines")
-    max_diff_int = int(max_diff) if isinstance(max_diff, int) else None
-
     return RepoConfig(
         name=repo_name,
         file_path=path,
@@ -314,7 +308,6 @@ def load_repo_config(path: Path) -> RepoConfig:
         branch_protection=bool(meta.get("branch_protection", False)),
         require_human_approval=bool(meta.get("require_human_approval", False)),
         auto_merge_on_lgtm=bool(meta.get("auto_merge_on_lgtm", True)),
-        max_diff_lines=max_diff_int,
         preflight_commands=[str(c) for c in (meta.get("preflight_commands") or [])],
         cleanup_commands=[str(c) for c in (meta.get("cleanup_commands") or [])],
         allowed_authors=[str(a).strip() for a in (meta.get("allowed_authors") or []) if str(a).strip()],

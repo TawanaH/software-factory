@@ -2,8 +2,8 @@
 
 Workers run `factory preflight` before invoking the independent reviewer or
 opening a PR. It enforces mechanical constraints:
-  - diff line budget (warns/fails on bloated diffs)
   - newly added stub markers (TODO, FIXME, NotImplementedError, etc.)
+  - lint/type suppression callouts and AI attribution checks
   - dependency manifest change callouts
   - repo-configured lint, typecheck, and test commands
 And prints a clean Markdown Evidence block ready for the PR description.
@@ -84,7 +84,6 @@ class PreflightReport:
     files_changed: list[str]
     lines_added: int
     lines_deleted: int
-    max_diff_lines: int
     stubs: list[StubFinding] = field(default_factory=list)
     suppressions: list[StubFinding] = field(default_factory=list)
     dependency_files_touched: list[str] = field(default_factory=list)
@@ -108,7 +107,6 @@ class PreflightReport:
             "lines_added": self.lines_added,
             "lines_deleted": self.lines_deleted,
             "total_changed_lines": self.total_changed_lines,
-            "max_diff_lines": self.max_diff_lines,
             "stubs": [{"file": s.file, "line": s.line_preview} for s in self.stubs],
             "suppressions": [{"file": s.file, "line": s.line_preview} for s in self.suppressions],
             "dependency_files_touched": self.dependency_files_touched,
@@ -128,7 +126,7 @@ class PreflightReport:
     def render_markdown(self) -> str:
         lines = [
             "### Verification & Diff Summary",
-            f"- **Diff:** `{len(self.files_changed)}` files, `+{self.lines_added} / -{self.lines_deleted}` lines (budget: {self.max_diff_lines})",
+            f"- **Diff:** `{len(self.files_changed)}` files, `+{self.lines_added} / -{self.lines_deleted}` lines",
         ]
         if self.command_checks:
             for chk in self.command_checks:
@@ -251,11 +249,6 @@ def run_preflight(
 ) -> PreflightReport:
     base_ref = resolve_base_ref(cwd, base)
     files, added, deleted = compute_diff_stats(cwd, base_ref)
-    max_lines = (
-        repo.max_diff_lines
-        if (repo and repo.max_diff_lines is not None)
-        else config.review.max_diff_lines
-    )
 
     stubs = scan_added_stubs(cwd, base_ref)
     suppressions = scan_lint_suppressions(cwd, base_ref)
@@ -267,11 +260,6 @@ def run_preflight(
 
     if added + deleted == 0:
         warnings.append(f"Diff against {base_ref} is empty.")
-    elif added + deleted > max_lines:
-        warnings.append(
-            f"Diff is {added + deleted} changed lines, exceeding the {max_lines}-line minimal-PR budget. "
-            "Trim unnecessary edits or split into sub-issues."
-        )
 
     if stubs:
         msg = f"Found {len(stubs)} newly added stub/TODO marker(s) in the diff."
@@ -317,7 +305,6 @@ def run_preflight(
         files_changed=files,
         lines_added=added,
         lines_deleted=deleted,
-        max_diff_lines=max_lines,
         stubs=stubs,
         suppressions=suppressions,
         dependency_files_touched=dep_files,

@@ -104,6 +104,20 @@ class TestPreflight(unittest.TestCase):
             self.assertTrue(any("suppression" in w.lower() for w in report.warnings))
             self.assertIn("Lint/type suppressions added", report.render_markdown())
 
+    def test_preflight_allows_large_clean_diff_without_line_cap_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._init_repo(root)
+            git(root, "checkout", "-b", "factory/issue-5")
+            (root / "big.py").write_text("\n".join(f"x_{i} = {i}" for i in range(500)) + "\n", encoding="utf-8")
+            git(root, "add", ".")
+            git(root, "commit", "-m", "Add large clean file")
+
+            report = run_preflight(root, "main", FactoryConfig(), run_commands=False)
+            self.assertTrue(report.ok)
+            self.assertEqual(report.warnings, [])
+            self.assertNotIn("budget", report.render_markdown().lower())
+
 
 if __name__ == "__main__":
     unittest.main()

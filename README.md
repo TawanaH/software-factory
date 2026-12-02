@@ -24,7 +24,7 @@ GitHub Issues & PRs
 ┌─────────────────────────────────────────┐
 │  Isolated Worker (1 worktree / issue)   │
 │  1. Build minimal diff + tests          │
-│  2. `factory preflight` (0 tokens)      │  ← lint/tests, diff budget, anti-stub
+│  2. `factory preflight` (0 tokens)      │  ← lint/tests, anti-stub, diff stats
 │  3. `factory review` (fresh/cross-model)│  ← minimalist critic, JSON verdict, <=2 loops
 │  4. Open PR with Evidence Package + CI  │
 └─────────────────────────────────────────┘
@@ -42,7 +42,7 @@ GitHub Issues & PRs
 ## Why This Design?
 
 - **Zero tokens wasted on plumbing:** Watching, dispatching, merging, cleaning up, and retargeting chains are deterministic Python (stdlib only—no `npm install`, no `pip install`).
-- **Minimal PRs, no AI slop:** Workers automatically apply 15 built-in engineering principles (`prompts/principles/`) via progressive disclosure, pass a mechanical preflight gate (diff budget, stub & AI-attribution blocker, lint/type suppression detector, repo checks), and clear a fresh-context/cross-model minimalist reviewer that audits code bloat, comments, tests, and plain prose before you see the PR.
+- **Minimal PRs, no AI slop:** Workers automatically apply 15 built-in engineering principles (`prompts/principles/`) via progressive disclosure, pass a mechanical preflight gate (stub & AI-attribution blocker, lint/type suppression detector, repo checks), and clear a fresh-context/cross-model minimalist reviewer that audits code bloat, comments, tests, and plain prose before you see the PR.
 - **Quota-smart model tiering:** Default to a mid-tier worker (`Sonnet`), opt in to a stronger model (`Opus`) only on `factory:complex` issues, and optionally offload independent review to a second provider (e.g., Gemini on Google AI Pro) to break model monoculture and stretch a single Claude plan.
 - **Safe across personal & work machines:** Private repo configs and machine-specific model profiles live in `~/.config/software-factory/`—never committed to this repo. Pull updates cleanly at work or home with zero conflicts or leaks. The repo template (`templates/repo.example.md`) also includes a checklist for making any repo factory-ready (strict typechecking, fast linters, behavioral tests, and E2E/smoke suites).
 - **Cross-platform & ADE-agnostic:** Runs on **macOS** (`launchd`) and **Linux** (`systemd --user`), with **[T3 Code](docs/T3_CODE.md)** as a first-class runtime plus built-in drivers for **Claude Code CLI**, **Codex CLI**, and **any custom ADE** ([docs/OTHER_ADES.md](docs/OTHER_ADES.md)).
