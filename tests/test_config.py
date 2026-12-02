@@ -64,6 +64,13 @@ class TestConfig(unittest.TestCase):
             self.assertEqual([r.name for r in repos], ["acme/widgets"])
             self.assertEqual(repos[0].base_branch, "dev")
 
+    def test_frontmatter_parses_inline_lists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "team.md"
+            p.write_text('---\nrepo: org/app\nallowed_authors: [alice, "bob", carol]\n---\n', encoding="utf-8")
+            repo = load_repo_config(p)
+            self.assertEqual(repo.allowed_authors, ["alice", "bob", "carol"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -238,8 +238,11 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
 
 
 def _parse_scalar(val: str) -> Any:
-    if val == "[]":
-        return []
+    if val.startswith("[") and val.endswith("]"):
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_scalar(part.strip()) for part in inner.split(",") if part.strip()]
     if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
         return val[1:-1]
     low = val.lower()
