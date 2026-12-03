@@ -696,7 +696,8 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   .kbd { font-family: var(--mono); font-size: 10px; color: var(--faint); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
 
   /* ---------- Layout ---------- */
-  .shell { max-width: 1320px; margin: 0 auto; padding: 24px 24px 56px; display: flex; flex-direction: column; gap: 20px; }
+  .shell { max-width: 1320px; margin: 0 auto; padding: 26px 24px 60px; }
+  #content { display: flex; flex-direction: column; gap: 24px; }
   .panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-lg); box-shadow: var(--shadow); }
   .panel-hd {
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
@@ -854,7 +855,7 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   .empty-state b { display: block; color: var(--fg-2); font-weight: 500; margin-bottom: 3px; }
 
   /* ---------- Repos ---------- */
-  .tabs { display: flex; gap: 2px; flex-wrap: wrap; align-items: center; border-bottom: 1px solid var(--line); margin-bottom: -4px; }
+  .tabs { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; border-bottom: 1px solid var(--line); margin-bottom: -8px; }
   .tab {
     position: relative; border: 0; background: transparent; cursor: pointer;
     padding: 9px 12px 11px; font-size: 12.5px; font-weight: 500; color: var(--muted);
@@ -871,14 +872,14 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   .repo-name .owner { color: var(--muted); font-weight: 400; }
   .repo-meta { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
   .lanes { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); }
-  .lane { border-left: 1px solid var(--line); padding: 12px 12px 14px; min-width: 0; display: flex; flex-direction: column; gap: 8px; min-height: 128px; }
+  .lane { border-left: 1px solid var(--line); padding: 14px 14px 16px; min-width: 0; display: flex; flex-direction: column; gap: 10px; min-height: 136px; }
   .lane:first-child { border-left: 0; }
-  .lane-hd { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; font-weight: 500; color: var(--fg-2); padding: 0 2px 2px; }
+  .lane-hd { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; font-weight: 500; color: var(--fg-2); padding: 0 2px 4px; }
   .lane-hd .t { display: inline-flex; align-items: center; gap: 7px; }
   .lane-hd .n { font-family: var(--mono); font-size: 11px; color: var(--faint); }
   .card {
     background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-md);
-    padding: 9px 10px; display: flex; flex-direction: column; gap: 7px; transition: border-color .15s, background .15s;
+    padding: 11px 12px; display: flex; flex-direction: column; gap: 8px; transition: border-color .15s, background .15s;
   }
   .card:hover { border-color: var(--line-2); }
   .card-title { font-size: 12.5px; font-weight: 500; line-height: 1.4; word-break: break-word; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
@@ -901,7 +902,7 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   .repo-error { padding: 10px 18px; border-bottom: 1px solid var(--line); color: var(--err); font-size: 12px; font-family: var(--mono); background: color-mix(in srgb, var(--err) 6%, transparent); }
 
   /* ---------- Bottom analytics ---------- */
-  .grid3 { display: grid; grid-template-columns: 1fr 1fr 1.25fr; gap: 20px; }
+  .grid3 { display: grid; grid-template-columns: 1fr 1fr 1.25fr; gap: 24px; }
   @media (max-width: 1000px) { .grid3 { grid-template-columns: 1fr 1fr; } .grid3 > :last-child { grid-column: 1 / -1; } }
   @media (max-width: 640px) { .grid3 { grid-template-columns: 1fr; } }
   .bars { display: flex; flex-direction: column; gap: 11px; }
@@ -923,7 +924,8 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   @media (max-width: 640px) {
     .topbar-inner, .shell { padding-left: 14px; padding-right: 14px; }
-    .shell { gap: 14px; padding-top: 14px; }
+    .shell { padding-top: 16px; }
+    #content { gap: 16px; }
     .panel-hd, .panel-bd, .roles { padding-left: 14px; padding-right: 14px; }
     .row { grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 10px 14px; }
     .row-badges { justify-content: flex-start; }
