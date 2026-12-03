@@ -147,12 +147,13 @@ class SelfUpdateConfig:
         )
 
 
-DEFAULT_NOTIFY_EVENTS = ["pr_ready", "blocked", "escalated", "auto_merged"]
+DEFAULT_NOTIFY_EVENTS = ["pr_ready", "blocked", "merge_refused", "escalated", "auto_merged"]
 
 
 @dataclass
 class NotificationConfig:
     webhook_url: str = ""
+    desktop: bool = False  # templates turn it on; off here so library use and tests stay silent
     events: list[str] = field(default_factory=lambda: list(DEFAULT_NOTIFY_EVENTS))
 
     @classmethod
@@ -162,6 +163,7 @@ class NotificationConfig:
         events = data.get("events")
         return cls(
             webhook_url=str(data.get("webhook_url") or "").strip(),
+            desktop=bool(data.get("desktop", False)),
             events=[str(e).strip() for e in events] if isinstance(events, list) else list(DEFAULT_NOTIFY_EVENTS),
         )
 

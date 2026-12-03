@@ -38,6 +38,7 @@ from .telemetry import TelemetryStore
 AUTO_HEAL_MARKER = f"{BOT_PREFIX} Auto-heal"
 CRASH_RETRY_MARKER = f"{BOT_PREFIX} Auto-heal (crash retry)"
 AUTO_MERGE_BLOCKED_MARKER = f"{BOT_PREFIX} Not auto-merging:"
+QUESTION_NOTIFY_WINDOW = timedelta(hours=24)
 SLASH_HANDLED_MARKER = f"{BOT_PREFIX} Command"
 
 
@@ -138,6 +139,7 @@ class Dispatcher:
     def run(self) -> list[str]:
         owner = self.gh.get_owner()
         self._routed: set[tuple[str, str, int]] | None = None
+        self._notified: set[tuple[str, str, int]] | None = None
         actions: list[str] = []
         errors: list[str] = []
 
@@ -608,14 +610,6 @@ class Dispatcher:
                     remove=[self.labels["in_progress"]],
                 )
                 self.telemetry.record("issue_blocked", repo=repo.name, issue=num, reason="crash_limit")
-                self.notifier.send(
-                    "escalated",
-                    title=f"Worker Blocked: {repo.name}#{num}",
-                    message="Worker stopped repeatedly without opening a PR.",
-                    url=str(issue.get("url") or ""),
-                    repo=repo.name,
-                    issue=num,
-                )
                 in_progress_count = max(0, in_progress_count - 1)
                 actions.append(f"crash-blocked {repo.name}#{num}")
 
@@ -746,8 +740,17 @@ class Dispatcher:
 
             # Manual LGTM merge path. Reactions on the LGTM show where it stands:
             # 👀 waiting on CI, 🚀 merged, 😕 refused (the reply says why).
-            def react_lgtm(content: str, ev: dict[str, Any] = approval) -> None:
+            def react_lgtm(content: str, ev: dict[str, Any] = approval, pr_url: str = str(pr.get("url") or "")) -> None:
                 self._react(repo.name, ev["kind"], ev["id"], content)
+                if content == "confused":
+                    self.notifier.send(
+                        "merge_refused",
+                        title=f"LGTM not merged: {repo.short_name}#{pr_num}",
+                        message="The factory couldn't merge on your LGTM; its reply on the PR says why.",
+                        url=pr_url,
+                        repo=repo.name,
+                        pr=pr_num,
+                    )
 
             if not repo.auto_merge_on_lgtm:
                 react_lgtm("confused")
@@ -877,6 +880,14 @@ class Dispatcher:
                     repo.name,
                     pr_num,
                     f"{AUTO_MERGE_BLOCKED_MARKER} {block_reason}. Comment `LGTM` to merge manually.",
+                )
+                self.notifier.send(
+                    "merge_refused",
+                    title=f"Auto-merge paused: {repo.short_name}#{pr_num}",
+                    message=f"{block_reason}. Comment LGTM to merge.",
+                    url=str(pr.get("url") or ""),
+                    repo=repo.name,
+                    pr=pr_num,
                 )
                 return f"auto-merge-paused {repo.name}#{pr_num} ({block_reason})"
             return None
@@ -1253,14 +1264,6 @@ class Dispatcher:
             )
             self.telemetry.record("worker_timed_out", repo=repo.name, issue=num)
             self.telemetry.record("issue_blocked", repo=repo.name, issue=num, reason="timeout")
-            self.notifier.send(
-                "blocked",
-                title=f"Worker Timed Out: {repo.name}#{num}",
-                message=f"Timed out after {hours}h. Reply on the issue or comment /escalate.",
-                url=str(issue.get("url") or ""),
-                repo=repo.name,
-                issue=num,
-            )
             in_progress_count = max(0, in_progress_count - 1)
             actions.append(f"timed-out {repo.name}#{num}")
 
@@ -1300,18 +1303,20 @@ class Dispatcher:
             repo.name, self.labels["blocked"], state="open", author=author_filter
         )
         for issue in sorted(blocked, key=lambda i: int(i["number"])):
-            if in_progress_count >= self.config.max_workers:
-                break
             issue_author = ((issue.get("author") or {}).get("login")) or owner
             if repo.allowed_authors and issue_author not in trusted:
                 continue
             num = int(issue["number"])
             try:
-                answers, pr = self._unrouted_answers(repo.name, num, trusted)
+                answers, pr, question = self._unrouted_answers(repo.name, num, trusted)
             except Exception as exc:  # noqa: BLE001 - one unreadable issue must not stall the others
                 print(f"warning: skipping unblock check for {repo.name}#{num}: {exc}", file=sys.stderr)
                 continue
             if not answers:
+                if question is not None:
+                    self._notify_question(repo.name, num, question)
+                continue
+            if in_progress_count >= self.config.max_workers:
                 continue
 
             start_branch = (
@@ -1357,9 +1362,10 @@ class Dispatcher:
 
     def _unrouted_answers(
         self, repo_name: str, issue_num: int, trusted: set[str]
-    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, dict[str, Any] | None]:
         """Owner replies posted after the factory's latest 🏭 comment (its question), wherever they are:
-        issue comments, PR conversation, inline comments or review bodies. Returns (answers, open PR)."""
+        issue comments, PR conversation, inline comments or review bodies.
+        Returns (answers, open PR, question as {kind, comment})."""
         items: list[tuple[str, dict[str, Any], str]] = [
             ("comment", c, str(c.get("created_at") or "")) for c in self.gh.list_issue_comments(repo_name, issue_num)
         ]
@@ -1374,8 +1380,10 @@ class Dispatcher:
             ]
             items += [("review", r, str(r.get("submitted_at") or "")) for r in self.gh.list_pr_reviews(repo_name, pr_num)]
         dated = [(kind, c, parse_iso(ts)) for kind, c, ts in items if ts]
-        bot_times = [ts for _, c, ts in dated if is_bot_comment(c.get("body"))]
-        question_at = max(bot_times) if bot_times else None
+        bot_items = [(ts, kind, c) for kind, c, ts in dated if is_bot_comment(c.get("body"))]
+        latest = max(bot_items, key=lambda x: x[0]) if bot_items else None
+        question_at = latest[0] if latest else None
+        question = {"kind": latest[1], "comment": latest[2]} if latest else None
         answers = []
         for kind, c, ts in sorted(dated, key=lambda x: x[2]):
             body = (c.get("body") or "").strip()
@@ -1390,7 +1398,39 @@ class Dispatcher:
                 continue
             url = str(c.get("html_url") or f"{kind}:{c.get('id')}")
             answers.append({"url": url, "kind": kind, "id": int(c.get("id", 0))})
-        return answers, pr
+        return answers, pr, question
+
+    def _notify_question(self, repo_name: str, issue_num: int, question: dict[str, Any]) -> None:
+        """Tell the human once per question: the factory posts as them, so GitHub never notifies them."""
+        c = question["comment"]
+        body = str(c.get("body") or "").lstrip()
+        if body.startswith(SLASH_HANDLED_MARKER):
+            return  # The human paused it themselves.
+        created = str(c.get("created_at") or "")
+        if not created or self.now_fn() - parse_iso(created) > QUESTION_NOTIFY_WINDOW:
+            return  # Old questions predate notifications; don't flood the human with them.
+        key = (repo_name, question["kind"], int(c.get("id", 0)))
+        if self._notified is None:
+            self._notified = {
+                (str(ev.get("repo")), str(ev.get("kind")), int(ev.get("comment_id") or 0))
+                for ev in self.telemetry.read_events()
+                if ev.get("event") == "question_notified"
+            }
+        if key in self._notified:
+            return
+        lines = body.removeprefix(BOT_PREFIX.strip()).strip().splitlines()
+        delivered = self.notifier.send(
+            "blocked",
+            title=f"Needs you: {repo_name.split('/')[-1]}#{issue_num}",
+            message=lines[0][:200] if lines else "A worker has a question.",
+            url=str(c.get("html_url") or ""),
+            repo=repo_name,
+            issue=issue_num,
+        )
+        if not delivered and self.notifier.wants("blocked"):
+            return  # Transient failure: try again next pass.
+        self._notified.add(key)
+        self.telemetry.record("question_notified", repo=repo_name, issue=issue_num, kind=key[1], comment_id=key[2])
 
     def _open_feedback_note(self, repo_name: str, issue_num: int) -> str:
         """Links from the issue's last feedback round if that round never finished, so a resumed worker sees them."""
