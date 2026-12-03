@@ -111,8 +111,12 @@ When woken by the dispatcher with `PR` and unhandled author comment links:
    - Review summary or general PR comment:
      `gh pr comment $PR --repo $REPO --body "🏭 Fixed in <short hash>: <comment url>"`
 3. If no change is needed, reply in the same place starting with `🏭 ` explaining why.
-4. If unclear or risky, reply with your question and finish with **Ending B**.
-5. Re-run `factory preflight`, wait for CI (step 6), and finish with **Ending A**, commenting `🏭 PR updated: <PR url>` on the issue.
+4. Then react on the author's comment so its status shows at a glance: `rocket` once the fix is pushed, `+1` if no change was needed. The dispatcher already added `eyes`; leave it.
+   - Inline comment: `gh api -X POST repos/$REPO/pulls/comments/<id>/reactions -f content=rocket`
+   - General PR comment: `gh api -X POST repos/$REPO/issues/comments/<id>/reactions -f content=rocket`
+   - Review summaries can't take reactions; the reply is enough.
+5. If unclear or risky, reply with your question and finish with **Ending B**.
+6. Re-run `factory preflight`, wait for CI as in the main flow's step 6, and finish with **Ending A**, commenting `🏭 PR updated: <PR url>` on the issue.
 
 ## Stacked PR Rebase Mode
 When woken by the dispatcher with `OLD_BASE` and `START` after a parent PR was merged:

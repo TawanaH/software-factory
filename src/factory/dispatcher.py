@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -136,6 +137,7 @@ class Dispatcher:
 
     def run(self) -> list[str]:
         owner = self.gh.get_owner()
+        self._routed: set[tuple[str, str, int]] | None = None
         actions: list[str] = []
         errors: list[str] = []
 
@@ -238,6 +240,35 @@ class Dispatcher:
             errors.append(f"{label}: {exc}")
             return current_count
 
+    def _react(self, repo_name: str, kind: str, target_id: int, content: str) -> None:
+        """Status for the human on GitHub. Purely cosmetic: a failure is logged, never raised."""
+        if kind not in {"issue", "comment", "review_comment"}:
+            return  # GitHub has no reactions on review summaries.
+        try:
+            self.gh.add_reaction(repo_name, kind, target_id, content)
+        except Exception as exc:  # noqa: BLE001
+            print(f"warning: no {content} reaction on {repo_name} {kind} {target_id}: {exc}", file=sys.stderr)
+
+    def _already_routed(self, repo_name: str, kind: str, comment: dict[str, Any]) -> bool:
+        """Each comment goes to a worker once. The record is ours alone, unlike a reaction the human can add."""
+        if self._routed is None:
+            self._routed = {
+                (str(ev.get("repo")), str(ev.get("kind")), int(ev.get("comment_id") or 0))
+                for ev in self.telemetry.read_events()
+                if ev.get("event") == "comment_routed"
+            }
+        return (repo_name, kind, int(comment.get("id", 0))) in self._routed
+
+    def _mark_routed(self, repo_name: str, issue_num: int, items: list[dict[str, Any]]) -> None:
+        """Call only after the worker was woken, so a failed wake leaves the comments to route again."""
+        for item in items:
+            self.telemetry.record(
+                "comment_routed", repo=repo_name, issue=issue_num, kind=item["kind"], comment_id=item["id"], url=item["url"]
+            )
+            if self._routed is not None:
+                self._routed.add((repo_name, item["kind"], int(item["id"])))
+            self._react(repo_name, item["kind"], int(item["id"]), "eyes")
+
     def _get_worker_status(self, repo: RepoConfig, title: str) -> WorkerStatus | None:
         fn = getattr(self.driver, "get_worker_status", None)
         if not callable(fn):
@@ -278,6 +309,7 @@ class Dispatcher:
 
             cmd, arg, source, comment_id = cmd_info
             tag = f"[cmd:{source}:{comment_id}]"
+            self._react(repo.name, "comment", comment_id, "eyes")
 
             if cmd == "pause":
                 if self.labels["in_progress"] in labels:
@@ -712,8 +744,13 @@ class Dispatcher:
                     actions.append(act)
                 continue
 
-            # Manual LGTM merge path.
+            # Manual LGTM merge path. Reactions on the LGTM show where it stands:
+            # 👀 waiting on CI, 🚀 merged, 😕 refused (the reply says why).
+            def react_lgtm(content: str, ev: dict[str, Any] = approval) -> None:
+                self._react(repo.name, ev["kind"], ev["id"], content)
+
             if not repo.auto_merge_on_lgtm:
+                react_lgtm("confused")
                 self.gh.comment_pr(
                     repo.name,
                     pr_num,
@@ -733,6 +770,7 @@ class Dispatcher:
                     pr_num,
                     f"{BOT_PREFIX} Not merging: this PR changes protected paths requiring another reviewer: {details}.",
                 )
+                react_lgtm("confused")
                 actions.append(f"merge-blocked-paths {repo.name}#{pr_num}")
                 continue
 
@@ -742,6 +780,7 @@ class Dispatcher:
                     pr_num,
                     f"{BOT_PREFIX} Not merging: repo config requires an approved GitHub review first. Comment LGTM again once approved.",
                 )
+                react_lgtm("confused")
                 actions.append(f"merge-blocked-approval {repo.name}#{pr_num}")
                 continue
 
@@ -754,6 +793,7 @@ class Dispatcher:
                     pr_num,
                     f"{BOT_PREFIX} Not merging: CI checks failed. Comment LGTM again once it's fixed.",
                 )
+                react_lgtm("confused")
                 actions.append(f"merge-blocked-ci {repo.name}#{pr_num}")
                 continue
 
@@ -763,6 +803,7 @@ class Dispatcher:
                     pr_num,
                     f"{BOT_PREFIX} Not merging: PR has merge conflicts. Comment LGTM again once resolved.",
                 )
+                react_lgtm("confused")
                 actions.append(f"merge-blocked-conflict {repo.name}#{pr_num}")
                 continue
 
@@ -774,7 +815,10 @@ class Dispatcher:
                         pr_num,
                         f"{BOT_PREFIX} CI still hasn't finished an hour after your LGTM. Comment LGTM again once it has.",
                     )
+                    react_lgtm("confused")
                     actions.append(f"merge-ci-timeout {repo.name}#{pr_num}")
+                else:
+                    react_lgtm("eyes")
                 continue
 
             self.gh.merge_pr(repo.name, pr_num, repo.merge_method, sha)
@@ -784,6 +828,7 @@ class Dispatcher:
                 else f"{BOT_PREFIX} Merged on your LGTM."
             )
             self.gh.comment_pr(repo.name, pr_num, note)
+            react_lgtm("rocket")
             self.telemetry.record(
                 "pr_merged",
                 repo=repo.name,
@@ -894,6 +939,7 @@ class Dispatcher:
                     "author": ((c.get("user") or {}).get("login")) or "",
                     "body": c.get("body") or "",
                     "created_at": parse_iso(created),
+                    "kind": "comment",
                 }
             )
         for r in reviews:
@@ -906,6 +952,7 @@ class Dispatcher:
                     "author": ((r.get("user") or {}).get("login")) or "",
                     "body": r.get("body") or "",
                     "created_at": parse_iso(submitted),
+                    "kind": "review",
                 }
             )
 
@@ -1259,8 +1306,12 @@ class Dispatcher:
             if repo.allowed_authors and issue_author not in trusted:
                 continue
             num = int(issue["number"])
-            comments = self.gh.list_issue_comments(repo.name, num)
-            if not self._has_owner_reply_after_bot(comments, trusted):
+            answers = [
+                {"url": str(c.get("html_url") or ""), "kind": "comment", "id": int(c.get("id", 0))}
+                for c in self._owner_replies_after_bot(self.gh.list_issue_comments(repo.name, num), trusted)
+                if not self._already_routed(repo.name, "comment", c)
+            ]
+            if not answers:
                 continue
 
             start_branch = self._resolve_start_for_existing(repo, issue)
@@ -1278,6 +1329,7 @@ class Dispatcher:
                 f"The author replied on the issue. Read the new comments and carry on "
                 f"following {self.factory_dir}/prompts/worker.md from where you stopped.\n"
                 f"REPO={repo.name} ISSUE={num} START={start_branch} FACTORY={self.factory_dir}"
+                + self._open_feedback_note(repo.name, num)
             )
             try:
                 ref = self._wake_worker(repo, num, start_branch, msg, model)
@@ -1290,25 +1342,45 @@ class Dispatcher:
                 )
                 raise
             in_progress_count += 1
+            self._mark_routed(repo.name, num, answers)
             self.telemetry.record("issue_unblocked", repo=repo.name, issue=num)
             actions.append(f"unblocked {repo.name}#{num} -> {ref}")
 
         return actions, in_progress_count
 
+    def _open_feedback_note(self, repo_name: str, issue_num: int) -> str:
+        """Links from the issue's last feedback round if that round never finished, so a resumed worker sees them."""
+        last_round: dict[str, Any] | None = None
+        finished = False
+        for ev in self.telemetry.read_events():
+            if ev.get("repo") != repo_name or ev.get("issue") != issue_num:
+                continue
+            if ev.get("event") == "review_feedback_routed":
+                last_round, finished = ev, False
+            elif ev.get("event") in {"pr_opened", "pr_updated"} and last_round is not None:
+                finished = True
+        if last_round is None or finished or not last_round.get("urls"):
+            return ""
+        links = "\n".join(f"- {u}" for u in last_round["urls"])
+        return f"\nReview comments from the last round, still yours to answer if they have no 🏭 reply:\n{links}"
+
     @staticmethod
-    def _has_owner_reply_after_bot(comments: list[dict[str, Any]], trusted_authors: set[str] | str) -> bool:
+    def _owner_replies_after_bot(
+        comments: list[dict[str, Any]], trusted_authors: set[str] | str
+    ) -> list[dict[str, Any]]:
         allowed = {trusted_authors} if isinstance(trusted_authors, str) else trusted_authors
         ordered = sorted(comments, key=lambda c: int(c.get("id", 0)))
         last_bot_idx = -1
         for idx, c in enumerate(ordered):
             if is_bot_comment(c.get("body")):
                 last_bot_idx = idx
-        for c in ordered[last_bot_idx + 1 :]:
-            author = ((c.get("user") or {}).get("login")) or ""
-            body = c.get("body") or ""
-            if author in allowed and not is_bot_comment(body) and parse_slash_command(body) is None:
-                return True
-        return False
+        return [
+            c
+            for c in ordered[last_bot_idx + 1 :]
+            if (((c.get("user") or {}).get("login")) or "") in allowed
+            and not is_bot_comment(c.get("body") or "")
+            and parse_slash_command(c.get("body") or "") is None
+        ]
 
     def _resolve_start_for_existing(self, repo: RepoConfig, issue: dict[str, Any]) -> str | None:
         num = int(issue["number"])
@@ -1348,7 +1420,7 @@ class Dispatcher:
                 add=[self.labels["in_progress"]],
                 remove=[self.labels["pr_open"]],
             )
-            links_block = "\n".join(f"- {url}" for url in unhandled)
+            links_block = "\n".join(f"- {item['url']}" for item in unhandled)
             msg = (
                 f"Follow the Review feedback section of {self.factory_dir}/prompts/worker.md.\n"
                 f"REPO={repo.name} ISSUE={num} PR={pr_num} START={pr_base} FACTORY={self.factory_dir}\n"
@@ -1365,12 +1437,14 @@ class Dispatcher:
                 )
                 raise
             in_progress_count += 1
+            self._mark_routed(repo.name, num, unhandled)
             self.telemetry.record(
                 "review_feedback_routed",
                 repo=repo.name,
                 issue=num,
                 pr=pr_num,
                 comment_count=len(unhandled),
+                urls=[item["url"] for item in unhandled],
             )
             actions.append(f"feedback {repo.name}#{num} (PR #{pr_num}, {len(unhandled)} comments) -> {ref}")
 
@@ -1378,9 +1452,10 @@ class Dispatcher:
 
     def _find_unhandled_review_feedback(
         self, repo_name: str, pr_num: int, trusted: set[str] | str
-    ) -> list[str]:
+    ) -> list[dict[str, Any]]:
+        """Owner comments with no 🏭 reply that were never routed, as {url, kind, id}."""
         allowed = {trusted} if isinstance(trusted, str) else trusted
-        unhandled: list[str] = []
+        unhandled: list[dict[str, Any]] = []
 
         inline = sorted(
             self.gh.list_pr_review_comments(repo_name, pr_num),
@@ -1404,9 +1479,10 @@ class Dispatcher:
                     and not is_bot_comment(body)
                     and not is_lgtm(body)
                     and parse_slash_command(body) is None
+                    and not self._already_routed(repo_name, "review_comment", c)
                 ):
                     url = c.get("html_url") or f"inline:{c.get('id')}"
-                    unhandled.append(str(url))
+                    unhandled.append({"url": str(url), "kind": "review_comment", "id": int(c.get("id", 0))})
 
         general = sorted(
             self.gh.list_pr_issue_comments(repo_name, pr_num),
@@ -1444,8 +1520,10 @@ class Dispatcher:
             ):
                 continue
             url = str(r.get("html_url") or "")
-            if not _is_linked_by_later_bot(url, parse_iso(submitted)):
-                unhandled.append(url or f"review:{r.get('id')}")
+            if not _is_linked_by_later_bot(url, parse_iso(submitted)) and not self._already_routed(
+                repo_name, "review", r
+            ):
+                unhandled.append({"url": url or f"review:{r.get('id')}", "kind": "review", "id": int(r.get("id", 0))})
 
         for c in general:
             author = ((c.get("user") or {}).get("login")) or ""
@@ -1461,8 +1539,10 @@ class Dispatcher:
             ):
                 continue
             url = str(c.get("html_url") or "")
-            if not _is_linked_by_later_bot(url, parse_iso(created)):
-                unhandled.append(url or f"comment:{c.get('id')}")
+            if not _is_linked_by_later_bot(url, parse_iso(created)) and not self._already_routed(
+                repo_name, "comment", c
+            ):
+                unhandled.append({"url": url or f"comment:{c.get('id')}", "kind": "comment", "id": int(c.get("id", 0))})
 
         return unhandled
 
@@ -1566,6 +1646,7 @@ class Dispatcher:
             urgent=self.labels.get("urgent", "factory:urgent") in _label_names(issue),
             auto_merge=self.labels.get("auto_merge", "factory:auto-merge") in _label_names(issue),
         )
+        self._react(repo.name, "issue", num, "eyes")
         actions.append(f"claimed {repo.name}#{num} (base={start_branch}, model={model.model}) -> {ref}")
         return actions, in_progress_count
 
