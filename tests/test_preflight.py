@@ -169,6 +169,27 @@ class TestPreflight(unittest.TestCase):
             self.assertEqual(report.risk.level, "HIGH")
             self.assertIn("Risk:", report.render_markdown())
 
+    def test_preflight_blocks_workflow_expression_injection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._init_repo(root)
+            git(root, "checkout", "-b", "factory/issue-8")
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                "name: CI\non: pull_request\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - name: unsafe\n        run: |\n          echo ${{ github.event.pull_request.title }}\n",
+                encoding="utf-8",
+            )
+            git(root, "add", ".")
+            git(root, "commit", "-m", "Add unsafe workflow")
+
+            report = run_preflight(root, "main", FactoryConfig(), run_commands=False)
+            self.assertFalse(report.ok)
+            self.assertEqual(len(report.workflow_injections), 1)
+            self.assertEqual(report.risk.level, "HIGH")
+            self.assertTrue(any("expression injection" in e.lower() for e in report.errors))
+
 
 if __name__ == "__main__":
     unittest.main()

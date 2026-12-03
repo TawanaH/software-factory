@@ -90,6 +90,7 @@ class RetroConfig:
     hour: int = 21
     minute: int = 0
     open_factory_issues: bool = False
+    auto_queue: bool = False
     factory_repo: str = ""
 
     @classmethod
@@ -101,6 +102,7 @@ class RetroConfig:
             hour=int(data.get("hour", 21)),
             minute=int(data.get("minute", 0)),
             open_factory_issues=bool(data.get("open_factory_issues", False)),
+            auto_queue=bool(data.get("auto_queue", False)),
             factory_repo=str(data.get("factory_repo", "")),
         )
 

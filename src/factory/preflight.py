@@ -65,6 +65,10 @@ TEST_SKIP_PATTERNS = [
     re.compile(r"\bt\.Skip(?:f|Now)?\s*\("),
 ]
 
+WORKFLOW_INJECTION_RE = re.compile(
+    r"\$\{\{\s*(?:github\.head_ref|github\.event\.(?:issue|pull_request|comment|review|discussion|commits|head_commit|pages|workflow_run)\.[A-Za-z0-9_.\[\]]+)\s*\}\}"
+)
+
 DEPENDENCY_FILES = {
     "package.json",
     "package-lock.json",
@@ -151,6 +155,7 @@ class PreflightReport:
     stubs: list[StubFinding] = field(default_factory=list)
     suppressions: list[StubFinding] = field(default_factory=list)
     secrets: list[StubFinding] = field(default_factory=list)
+    workflow_injections: list[StubFinding] = field(default_factory=list)
     test_skips: list[StubFinding] = field(default_factory=list)
     deleted_test_files: list[str] = field(default_factory=list)
     protected_tests_touched: list[str] = field(default_factory=list)
@@ -347,6 +352,52 @@ def scan_test_skips(cwd: Path, base_ref: str) -> list[StubFinding]:
     return [f for f in raw if _is_test_file(f.file)]
 
 
+def scan_workflow_injections(cwd: Path, base_ref: str) -> list[StubFinding]:
+    """Flag untrusted GitHub Actions ${{ github.event.* }} / ${{ github.head_ref }} inside workflow diffs."""
+    res = subprocess.run(
+        ["git", "-C", str(cwd), "diff", "-U3", f"{base_ref}...HEAD", "--", ".github/workflows"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    findings: list[StubFinding] = []
+    current_file = ""
+    in_run_block = False
+    run_indent = 0
+    for line in res.stdout.splitlines():
+        if line.startswith("+++ b/"):
+            current_file = line[6:].strip()
+            in_run_block = False
+            continue
+        if line.startswith("@@"):
+            in_run_block = False
+            continue
+        if line.startswith("-"):
+            continue
+        is_added = line.startswith("+") and not line.startswith("+++")
+        content = line[1:] if line and line[0] in {"+", " "} else line
+        stripped = content.lstrip()
+        indent = len(content) - len(stripped)
+
+        if re.match(r"^-?\s*run\s*:\s*", stripped):
+            rest = re.sub(r"^-?\s*run\s*:\s*", "", stripped)
+            if rest in {"|", ">", "|-", ">-", "|+", ">+"} or rest == "":
+                in_run_block = True
+                run_indent = indent
+            else:
+                in_run_block = False
+                if is_added and WORKFLOW_INJECTION_RE.search(rest):
+                    findings.append(StubFinding(file=current_file, line_preview=stripped[:120]))
+            continue
+
+        if in_run_block:
+            if stripped and indent <= run_indent:
+                in_run_block = False
+            elif is_added and WORKFLOW_INJECTION_RE.search(content):
+                findings.append(StubFinding(file=current_file, line_preview=stripped[:120]))
+    return findings
+
+
 def scan_deleted_test_files(cwd: Path, base_ref: str) -> list[str]:
     res = subprocess.run(
         ["git", "-C", str(cwd), "diff", "--diff-filter=D", "--name-only", f"{base_ref}...HEAD"],
@@ -376,6 +427,7 @@ def compute_risk_score(
     deleted_test_files: list[str],
     protected_tests_touched: list[str],
     repo: RepoConfig | None = None,
+    workflow_injections: list[StubFinding] | None = None,
 ) -> RiskScore:
     score = 0
     reasons: list[str] = []
@@ -383,6 +435,10 @@ def compute_risk_score(
     if secrets:
         score += 5
         reasons.append("potential secret detected")
+
+    if workflow_injections:
+        score += 5
+        reasons.append("workflow expression injection")
 
     if repo and repo.protected_paths:
         for rule in repo.protected_paths:
@@ -473,6 +529,7 @@ def run_preflight(
     stubs = scan_added_stubs(cwd, base_ref)
     suppressions = scan_lint_suppressions(cwd, base_ref)
     secrets = scan_added_secrets(cwd, base_ref, files)
+    workflow_injections = scan_workflow_injections(cwd, base_ref)
     test_skips = scan_test_skips(cwd, base_ref)
     deleted_tests = scan_deleted_test_files(cwd, base_ref)
     protected_tests = scan_protected_test_files(files, repo.protected_test_patterns if repo else [])
@@ -484,6 +541,7 @@ def run_preflight(
         total_changed_lines=added + deleted,
         dep_files=dep_files,
         secrets=secrets,
+        workflow_injections=workflow_injections,
         test_skips=test_skips,
         deleted_test_files=deleted_tests,
         protected_tests_touched=protected_tests,
@@ -500,6 +558,12 @@ def run_preflight(
         errors.append(
             f"Potential secret/credential leak detected in {len(secrets)} location(s). "
             "Remove secrets and .env files before pushing."
+        )
+
+    if workflow_injections:
+        errors.append(
+            f"GitHub Actions expression injection detected in {len(workflow_injections)} workflow run: line(s). "
+            "Pass untrusted `${{ github.event.* }}` / `${{ github.head_ref }}` values via `env:` instead of inline interpolation."
         )
 
     if protected_tests:
@@ -565,6 +629,7 @@ def run_preflight(
         stubs=stubs,
         suppressions=suppressions,
         secrets=secrets,
+        workflow_injections=workflow_injections,
         test_skips=test_skips,
         deleted_test_files=deleted_tests,
         protected_tests_touched=protected_tests,

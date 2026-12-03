@@ -117,10 +117,12 @@ def run_retro(
     if should_open and gh is not None:
         factory_section = extract_factory_wide_section(output)
         if factory_section:
+            issue_labels = [config.labels["queue"]] if config.retro.auto_queue else None
             issue_url = gh.create_issue(
                 config.retro.factory_repo,
                 title=f"Daily factory retro proposals ({day_slug})",
                 body=factory_section,
+                labels=issue_labels,
             )
 
     store.record(

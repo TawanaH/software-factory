@@ -400,6 +400,84 @@ class ModelUsageTests(unittest.TestCase):
         self.assertFalse(st2["model_usage"]["available"])
         self.assertIn("acme/app", format_terminal_status(st2))
 
+    def test_collect_quota_merges_dynamic_provider_caches_and_log_fallback(self) -> None:
+        caches = Path(self.tmp.name) / "caches"
+        logs = Path(self.tmp.name) / "merge_logs"
+        caches.mkdir()
+        logs.mkdir()
+        now = datetime(2026, 12, 3, 2, 30, 0, tzinfo=timezone.utc)
+
+        (caches / "antigravity.json").write_text(
+            json.dumps(
+                {
+                    "displayName": "Antigravity",
+                    "driver": "antigravity",
+                    "instanceId": "antigravity",
+                    "enabled": True,
+                    "auth": {"label": "Google account"},
+                    "usageLimits": {
+                        "checkedAt": "2026-12-03T02:23:43.767Z",
+                        "windows": [
+                            {
+                                "id": "gemini-5h",
+                                "kind": "session",
+                                "label": "Gemini Models · 5-hour",
+                                "usedPercent": 42.3,
+                                "resetsAt": "2026-12-03T03:22:31.000Z",
+                            },
+                            {
+                                "id": "gemini-weekly",
+                                "kind": "weekly",
+                                "label": "Gemini Models · Weekly",
+                                "usedPercent": 49.6,
+                                "resetsAt": "2026-12-08T21:08:13.000Z",
+                            },
+                        ],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (caches / "claudeAgent.json").write_text(
+            json.dumps(
+                {
+                    "displayName": "Claude",
+                    "driver": "claudeAgent",
+                    "instanceId": "claudeAgent",
+                    "enabled": True,
+                    "auth": {"label": "Claude Pro Subscription"},
+                    "usageLimits": {"checkedAt": "2026-12-03T02:23:44.082Z", "windows": []},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (caches / "codex.json").write_text(
+            json.dumps(
+                {
+                    "displayName": "Codex",
+                    "enabled": False,
+                    "usageLimits": {"windows": [{"id": "5h", "usedPercent": 50}]},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (logs / "events.test.log").write_text(
+            _rl_line("2026-12-03T02:24:00.000Z", 0.13, 0.2, int((now + timedelta(hours=2)).timestamp()), int((now + timedelta(days=2)).timestamp()))
+            + "\n",
+            encoding="utf-8",
+        )
+
+        q = collect_quota(driver="t3", logs_dir=logs, caches_dir=caches, now=now)
+        self.assertTrue(q["available"])
+        by_id = {p["provider"]: p for p in q["providers"]}
+        self.assertEqual(set(by_id.keys()), {"antigravity", "claudeAgent"})
+        self.assertEqual(by_id["antigravity"]["display_name"], "Antigravity")
+        self.assertEqual(len(by_id["antigravity"]["windows"]), 2)
+        self.assertEqual(by_id["antigravity"]["windows"][0]["remaining_pct"], 57.7)
+        self.assertEqual(by_id["claudeAgent"]["display_name"], "Claude")
+        self.assertEqual(by_id["claudeAgent"]["plan_label"], "Claude Pro Subscription")
+        self.assertEqual(by_id["claudeAgent"]["windows"][0]["remaining_pct"], 87.0)
+
 
 if __name__ == "__main__":
     unittest.main()

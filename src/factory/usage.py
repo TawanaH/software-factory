@@ -91,6 +91,10 @@ def default_provider_logs_dir() -> Path:
     return t3_home() / "userdata" / "logs" / "provider"
 
 
+def default_provider_caches_dir() -> Path:
+    return t3_home() / "caches"
+
+
 def parse_issue_title(title: str) -> tuple[str, str, int] | None:
     """Return ``(role, repo, issue)`` for factory issue threads, where role is worker/review/archive."""
     m = _ISSUE_TITLE_RE.match((title or "").strip())
@@ -407,51 +411,172 @@ def _build_quota_entry(hit: dict[str, Any], now: datetime) -> dict[str, Any]:
     }
 
 
+def _parse_iso_ts(value: Any) -> datetime | None:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _read_provider_caches(caches_root: Path, now: datetime) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, str]]]:
+    """Read enabled provider usageLimits & metadata dynamically from ``<T3CODE_HOME>/caches/*.json``."""
+    entries: dict[str, dict[str, Any]] = {}
+    meta_by_provider: dict[str, dict[str, str]] = {}
+    if not caches_root.is_dir():
+        return entries, meta_by_provider
+
+    for path in sorted(caches_root.glob("*.json")):
+        if not path.is_file():
+            continue
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+
+        provider_id = str(doc.get("instanceId") or doc.get("driver") or path.stem)
+        display_name = str(doc.get("displayName") or provider_id)
+        plan_label = str(((doc.get("auth") or {}).get("label")) or "")
+        meta_by_provider[provider_id] = {"display_name": display_name, "plan_label": plan_label}
+
+        if not doc.get("enabled", False):
+            continue
+
+        limits = doc.get("usageLimits")
+        if not isinstance(limits, dict):
+            continue
+        raw_windows = limits.get("windows")
+        if not isinstance(raw_windows, list) or not raw_windows:
+            continue
+
+        observed_at = str(limits.get("checkedAt") or doc.get("checkedAt") or "")
+        windows: list[dict[str, Any]] = []
+        for w in raw_windows:
+            if not isinstance(w, dict):
+                continue
+            used_raw = w.get("usedPercent")
+            if used_raw is None:
+                util_raw = w.get("utilization")
+                if util_raw is not None:
+                    try:
+                        used_raw = float(util_raw) * 100.0
+                    except (TypeError, ValueError):
+                        used_raw = None
+            try:
+                used_pct = round(max(0.0, min(100.0, float(used_raw))), 1) if used_raw is not None else None
+            except (TypeError, ValueError):
+                used_pct = None
+            util_f = round(used_pct / 100.0, 4) if used_pct is not None else None
+            resets_at = w.get("resetsAt")
+            if isinstance(resets_at, (int, float)):
+                resets_at = _epoch_iso(resets_at)
+            elif not isinstance(resets_at, str):
+                resets_at = None
+            reset_dt = _parse_iso_ts(resets_at)
+            reset = bool(reset_dt is not None and reset_dt <= now)
+            status = str(w.get("status") or ("limit_reached" if (used_pct is not None and used_pct >= 100.0) else "allowed"))
+            key = str(w.get("id") or w.get("key") or w.get("kind") or f"w{len(windows)}")
+            label = str(w.get("label") or window_label(key))
+            windows.append(
+                {
+                    "key": key,
+                    "kind": str(w.get("kind") or ""),
+                    "label": label,
+                    "utilization": util_f,
+                    "used_pct": used_pct,
+                    "remaining_pct": round(100.0 - used_pct, 1) if used_pct is not None else None,
+                    "resets_at": resets_at,
+                    "status": status,
+                    "reset": reset,
+                }
+            )
+        if windows:
+            entries[provider_id] = {
+                "provider": provider_id,
+                "display_name": display_name,
+                "plan_label": plan_label,
+                "source": "cache",
+                "observed_at": observed_at,
+                "status": "limit_reached" if any(w["status"] != "allowed" for w in windows) else "allowed",
+                "rate_limit_type": None,
+                "overage_status": None,
+                "is_using_overage": False,
+                "windows": windows,
+            }
+    return entries, meta_by_provider
+
+
 def collect_quota(
     driver: str = "t3",
     logs_dir: str | Path | None = None,
+    caches_dir: str | Path | None = None,
     now: datetime | None = None,
     max_files: int = 20,
 ) -> dict[str, Any]:
-    """Latest subscription rate-limit windows per provider, parsed from T3 provider event logs.
-
-    Scans the ``max_files`` most recently modified ``events.*.log`` files, reading each
-    backwards and stopping at its newest rate-limit event; the newest event per provider wins.
+    """Latest subscription rate-limit windows per provider, dynamically merged from:
+      1. T3 provider cache files (``<T3CODE_HOME>/caches/*.json`` — ``usageLimits.windows``)
+      2. T3 provider event logs (``<T3CODE_HOME>/userdata/logs/provider/events.*.log``)
     """
     if driver != "t3":
         return {"available": False, "reason": f"driver '{driver}' does not expose quota", "providers": []}
-    root = Path(logs_dir) if logs_dir else default_provider_logs_dir()
-    if not root.is_dir():
-        return {"available": False, "reason": f"T3 provider logs not found at {root}", "providers": []}
+
     now = now or datetime.now(timezone.utc)
     started = time.monotonic()
-    try:
-        files = sorted(
-            ((p.stat().st_mtime, p) for p in root.glob("events.*.log") if p.is_file()),
-            key=lambda x: x[0],
-            reverse=True,
-        )[: max(1, max_files)]
-    except OSError as exc:
-        return {"available": False, "reason": f"cannot list T3 provider logs: {exc}", "providers": []}
 
-    latest: dict[str, dict[str, Any]] = {}
-    for _mtime, path in files:
+    # 1. Dynamic provider caches (covers Antigravity/Gemini, Claude, Codex, OpenCode, etc.)
+    caches_root = (
+        Path(caches_dir)
+        if caches_dir is not None
+        else (None if logs_dir is not None else default_provider_caches_dir())
+    )
+    merged: dict[str, dict[str, Any]] = {}
+    meta_by_provider: dict[str, dict[str, str]] = {}
+    if caches_root is not None:
+        merged, meta_by_provider = _read_provider_caches(caches_root, now)
+
+    # 2. Real-time provider event logs (fills in or freshens providers like Claude when cache probe fails)
+    logs_root = Path(logs_dir) if logs_dir is not None else default_provider_logs_dir()
+    if logs_root.is_dir():
         try:
-            for line in _reverse_lines(path):
-                hit = _parse_rate_limit_line(line)
-                if not hit:
-                    continue
-                prev = latest.get(hit["provider"])
-                if prev is None or hit["observed_at"] > prev["observed_at"]:
-                    latest[hit["provider"]] = hit
-                break  # newest event in this file found; older lines can't be newer
+            files = sorted(
+                ((p.stat().st_mtime, p) for p in logs_root.glob("events.*.log") if p.is_file()),
+                key=lambda x: x[0],
+                reverse=True,
+            )[: max(1, max_files)]
         except OSError:
-            continue
+            files = []
 
-    providers = sorted((_build_quota_entry(h, now) for h in latest.values()), key=lambda e: e["provider"])
+        latest: dict[str, dict[str, Any]] = {}
+        for _mtime, path in files:
+            try:
+                for line in _reverse_lines(path):
+                    hit = _parse_rate_limit_line(line)
+                    if not hit:
+                        continue
+                    prev = latest.get(hit["provider"])
+                    if prev is None or hit["observed_at"] > prev["observed_at"]:
+                        latest[hit["provider"]] = hit
+                    break
+            except OSError:
+                continue
+
+        for prov_id, hit in latest.items():
+            entry = _build_quota_entry(hit, now)
+            entry["source"] = "logs"
+            meta = meta_by_provider.get(prov_id) or {}
+            entry["display_name"] = meta.get("display_name") or prov_id
+            entry["plan_label"] = meta.get("plan_label") or ""
+            existing = merged.get(prov_id)
+            if existing is None or (entry["observed_at"] and entry["observed_at"] > existing.get("observed_at", "")):
+                merged[prov_id] = entry
+
+    providers = sorted(merged.values(), key=lambda e: (e.get("display_name") or e["provider"]).lower())
     return {
         "available": bool(providers),
-        "reason": "" if providers else "no rate-limit events found in recent T3 provider logs",
+        "reason": "" if providers else "no provider usage limits found in local T3 caches or logs",
         "providers": providers,
         "scan_ms": round((time.monotonic() - started) * 1000, 1),
     }

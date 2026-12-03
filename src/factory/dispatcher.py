@@ -1045,6 +1045,24 @@ class Dispatcher:
                     f"{BOT_PREFIX} Merged in #{pr_num} into `{pr_base}`.",
                 )
 
+            if was_merged:
+                already_recorded = any(
+                    ev.get("event") == "pr_merged"
+                    and ev.get("repo") == repo.name
+                    and ev.get("issue") == num
+                    for ev in self.telemetry.read_events()
+                )
+                if not already_recorded:
+                    self.telemetry.record(
+                        "pr_merged",
+                        repo=repo.name,
+                        issue=num,
+                        pr=pr_num,
+                        merge_method="manual",
+                        auto_merged=False,
+                        manual=True,
+                    )
+
             if was_merged and repo.post_merge_hooks:
                 actions.extend(self._run_post_merge_hooks(repo, num, pr))
 

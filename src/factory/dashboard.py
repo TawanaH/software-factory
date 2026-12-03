@@ -829,21 +829,24 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     .urow .r { text-align: left; }
     .lbl-m { display: block; font-size: 10.5px; color: var(--faint); margin-bottom: 2px; }
   }
-  .quota { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
-  .qwin { padding: 16px 18px 18px; border-left: 1px solid var(--line); min-width: 0; }
-  .qwin:first-child { border-left: 0; }
+  .qgroups { display: flex; flex-direction: column; }
+  .qgroup { border-top: 1px solid var(--line); }
+  .qgroup:first-child { border-top: 0; }
+  .qgroup-hd { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 18px 0; font-size: 12px; }
+  .qgroup-hd .prov { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; color: var(--fg); }
+  .quota { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; padding: 12px 18px 16px; }
+  .qwin { padding: 14px 16px 15px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-2); min-width: 0; }
   .qwin-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--fg-2); }
-  .qwin-hd .prov { display: inline-flex; align-items: center; gap: 7px; font-weight: 500; }
+  .qwin-hd .prov { display: inline-flex; align-items: center; gap: 7px; font-weight: 500; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .qwin-v { display: flex; align-items: baseline; gap: 8px; margin-top: 8px; }
-  .qwin-v .big { font-family: var(--mono); font-size: 26px; font-weight: 500; letter-spacing: -0.035em; font-variant-numeric: tabular-nums; line-height: 1.1; }
+  .qwin-v .big { font-family: var(--mono); font-size: 24px; font-weight: 500; letter-spacing: -0.035em; font-variant-numeric: tabular-nums; line-height: 1.1; }
   .qwin-v .unit { font-size: 12px; color: var(--muted); }
-  .qbar { position: relative; height: 6px; border-radius: 3px; background: var(--surface-3); overflow: hidden; margin-top: 12px; }
+  .qbar { position: relative; height: 6px; border-radius: 3px; background: var(--surface-3); overflow: hidden; margin-top: 11px; }
   .qbar i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; transition: width .4s ease; }
   .qbar.reset i { opacity: .35; }
   .qticks { display: flex; justify-content: space-between; margin-top: 8px; font-size: 11px; color: var(--muted); gap: 8px; }
   .qticks .num { color: var(--fg-2); }
   .quota-foot { padding: 9px 18px; border-top: 1px solid var(--line); font-size: 11px; color: var(--faint); display: flex; gap: 12px; flex-wrap: wrap; justify-content: space-between; }
-  @media (max-width: 640px) { .qwin { border-left: 0; border-top: 1px solid var(--line); } .qwin:first-child { border-top: 0; } }
   .tok {
     display: inline-flex; align-items: center; gap: 5px; height: 19px; padding: 0 7px; border-radius: 5px;
     font-family: var(--mono); font-size: 10.5px; color: var(--fg-2); white-space: nowrap; cursor: default;
@@ -1162,10 +1165,13 @@ function renderQuota(st) {
   const q = st.quota || {};
   const provs = (q.providers || []).filter(p => (p.windows || []).length);
   if (!q.available || !provs.length) return "";
-  const cells = [];
+  const groups = [];
   let observed = "";
   for (const p of provs) {
-    if (!observed || p.observed_at > observed) observed = p.observed_at;
+    if (!observed || (p.observed_at && p.observed_at > observed)) observed = p.observed_at;
+    const pname = p.display_name || providerName(p.provider);
+    const plan = p.plan_label ? `<span class="sub">${esc(p.plan_label)}</span>` : "";
+    const cells = [];
     for (const w of p.windows) {
       const used = w.used_pct;
       const tone = quotaTone(used);
@@ -1175,22 +1181,30 @@ function renderQuota(st) {
         : (status && status !== "allowed" ? `<span class="badge dotted b-err">${esc(w.status)}</span>` : `<span class="badge dotted b-ok">OK</span>`);
       const big = w.reset ? "100" : (w.remaining_pct == null ? "—" : String(Math.round(w.remaining_pct)));
       const foot = w.reset
-        ? `<span>was <span class="num">${used == null ? "—" : Math.round(used) + "%"}</span> used · window rolled over</span><span>reset ${esc(relTime(w.resets_at))}</span>`
-        : `<span><span class="num">${used == null ? "—" : used.toFixed(used % 1 ? 1 : 0) + "%"}</span> used</span>${w.resets_at ? `<span data-until="${esc(w.resets_at)}" title="${esc(w.resets_at)}">resets in ${esc(untilText(w.resets_at))}</span>` : ""}`;
+        ? `<span>was <span class="num">${used == null ? "—" : Math.round(used) + "%"}</span> used · rolled over</span><span>reset ${esc(relTime(w.resets_at))}</span>`
+        : `<span><span class="num">${used == null ? "—" : used.toFixed(used % 1 ? 1 : 0) + "%"}</span> used</span>${w.resets_at ? `<span data-until="${esc(w.resets_at)}" title="${esc(w.resets_at)}">resets in ${esc(untilText(w.resets_at))}</span>` : '<span class="faint">full window</span>'}`;
+      const wTitle = /window/i.test(w.label || "") || /·/.test(w.label || "") ? w.label : `${w.label} window`;
       cells.push(`<div class="qwin">
-        <div class="qwin-hd"><span class="prov"><span class="badge">${esc(providerName(p.provider))}</span>${esc(w.label)} window</span>${badge}</div>
+        <div class="qwin-hd"><span class="prov" title="${esc(wTitle)}">${esc(wTitle)}</span>${badge}</div>
         <div class="qwin-v"><span class="big" style="color:${w.reset ? "var(--fg)" : tone}">${big}${big === "—" ? "" : "%"}</span><span class="unit">remaining</span></div>
         <div class="qbar ${w.reset ? "reset" : ""}"><i style="width:${w.reset ? 0 : Math.max(used || 0, used ? 1 : 0)}%;background:${tone}"></i></div>
         <div class="qticks">${foot}</div>
       </div>`);
     }
+    groups.push(`<div class="qgroup">
+      <div class="qgroup-hd">
+        <span class="prov"><span class="badge">${esc(pname)}</span>${plan}</span>
+        <span class="sub">${esc(relTime(p.observed_at) ? "updated " + relTime(p.observed_at) : "")}</span>
+      </div>
+      <div class="quota">${cells.join("")}</div>
+    </div>`);
   }
-  const overage = provs.filter(p => p.is_using_overage).map(p => providerName(p.provider));
+  const overage = provs.filter(p => p.is_using_overage).map(p => p.display_name || providerName(p.provider));
   return `<section class="panel">
-    <div class="panel-hd"><div><h2 class="h">Subscription quota</h2><div class="sub">Rolling rate-limit windows reported by the provider</div></div>
+    <div class="panel-hd"><div><h2 class="h">Subscription quota <span class="count">${provs.length} provider${provs.length === 1 ? "" : "s"}</span></h2><div class="sub">Dynamic rate-limit windows across all enabled T3 providers</div></div>
       ${overage.length ? `<span class="badge dotted b-warn">Using overage · ${esc(overage.join(", "))}</span>` : ""}</div>
-    <div class="quota">${cells.join("")}</div>
-    <div class="quota-foot"><span>Read from local T3 provider logs · 0 tokens, 0 API calls</span><span>as of ${esc(relTime(observed) || "—")}</span></div>
+    <div class="qgroups">${groups.join("")}</div>
+    <div class="quota-foot"><span>Read dynamically from local T3 provider caches &amp; logs · 0 tokens, 0 API calls</span><span>as of ${esc(relTime(observed) || "—")}</span></div>
   </section>`;
 }
 

@@ -166,14 +166,34 @@ def run_review(
         if (repo and issue_num is not None)
         else f"factory review {cwd.name}"
     )
-    raw = driver.run_one_shot(
-        cwd=cwd,
-        prompt=full_prompt,
-        model=config.reviewer_model,
-        title=title,
-        output_schema_path=schema_path if schema_path.exists() else None,
-        project=repo.t3_project if (repo and repo.t3_project) else None,
-    )
+    raw = ""
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            raw = driver.run_one_shot(
+                cwd=cwd,
+                prompt=full_prompt,
+                model=config.reviewer_model,
+                title=title,
+                output_schema_path=schema_path if schema_path.exists() else None,
+                project=repo.t3_project if (repo and repo.t3_project) else None,
+            )
+            last_exc = None
+            break
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if attempt == 0:
+                continue
+    if last_exc is not None:
+        if telemetry is not None:
+            telemetry.record(
+                "reviewer_error",
+                repo=repo.name if repo else "",
+                issue=issue_num,
+                model=config.reviewer_model.model,
+                error=str(last_exc)[:300],
+            )
+        raise last_exc
     result = parse_review_verdict(raw, model=config.reviewer_model.model)
 
     if telemetry is not None:
