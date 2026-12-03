@@ -70,6 +70,8 @@ class TestReviewerAndRetro(unittest.TestCase):
             res_small = run_review(root, "main", cfg, drv, telemetry=tel)
             self.assertTrue(res_small.skipped)
             self.assertEqual(len(drv.calls), 0)
+            skip_events = [e for e in tel.read_events() if e.get("event") == "reviewer_verdict"]
+            self.assertEqual([(e["verdict"], e["reason"]) for e in skip_events], [("skipped", "small_diff")])
 
             # Larger diff with a lint suppression -> calls reviewer and includes preflight static signal
             lines = [f"line_{i} = {i}" for i in range(40)]

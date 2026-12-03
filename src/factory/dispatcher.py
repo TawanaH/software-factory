@@ -107,17 +107,6 @@ def _latest_commit_info(pr: dict[str, Any]) -> tuple[str | None, datetime | None
     return sha, dt
 
 
-def _pr_body_confirms_clean_review(body: str) -> bool:
-    low = (body or "").lower()
-    patterns = [
-        r"independent\s+review\s*:?\s*\*?\*?(?:clean|skipped)",
-        r"reviewer\s+verdict\s*:?\s*\*?\*?(?:clean|skipped)",
-        r"factory\s+review\s*:?\s*\*?\*?(?:clean|skipped)",
-        r"verdict\s*:?\s*`?(?:clean|skipped)`?",
-    ]
-    return any(re.search(pat, low) for pat in patterns)
-
-
 def _pr_body_has_high_risk(body: str) -> bool:
     low = (body or "").lower()
     return bool(re.search(r"risk\s*:?\s*\*?\*?high\b", low))
@@ -829,8 +818,8 @@ class Dispatcher:
                 block_reason = f"touches protected paths ({details})"
             elif _pr_body_has_high_risk(str(pr.get("body") or "")):
                 block_reason = "PR preflight risk scorecard is HIGH"
-            elif self.config.review.enabled and not self._has_clean_review(repo.name, issue_num, str(pr.get("body") or "")):
-                block_reason = "clean independent review verdict not confirmed"
+            elif self.config.review.enabled and not self._has_clean_review(repo.name, issue_num):
+                block_reason = "no clean independent review recorded for this issue"
 
         if block_reason:
             existing = self.gh.list_pr_issue_comments(repo.name, pr_num)
@@ -868,16 +857,15 @@ class Dispatcher:
         )
         return f"auto-merged {repo.name}#{pr_num} (issue #{issue_num})"
 
-    def _has_clean_review(self, repo_name: str, issue_num: int, pr_body: str) -> bool:
-        if _pr_body_confirms_clean_review(pr_body):
-            return True
+    def _has_clean_review(self, repo_name: str, issue_num: int) -> bool:
+        """Only the reviewer's own recorded verdict counts, never text the worker wrote in the PR."""
         for ev in reversed(self.telemetry.read_events()):
             if (
                 ev.get("event") == "reviewer_verdict"
                 and ev.get("repo") == repo_name
                 and ev.get("issue") == issue_num
             ):
-                return str(ev.get("verdict") or "").lower() == "clean"
+                return str(ev.get("verdict") or "").lower() in {"clean", "skipped"}
         return False
 
     def _find_unanswered_lgtm(

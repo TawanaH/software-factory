@@ -41,6 +41,7 @@ Run the fresh-context / cross-model reviewer:
 ```
 - Exit `0` (`verdict: "clean"`): proceed to step 5.
 - Exit `2` (`verdict: "revise"`): address every `blocking` finding (deletions/bloat, comment/suppression audits, correctness, tests, prose), re-run preflight, commit, and re-run `factory review`.
+- Exit `3` (reviewer unavailable): don't substitute your own or a subagent's review. Proceed to step 5 and write `Independent review: unavailable (<error>)` in the PR. Auto-merge then waits for the author's LGTM.
 - **Hard cap: 2 revision rounds.** If round 2 still returns blocking findings you disagree with or cannot cleanly resolve, stop with **Ending B** and present both sides to the author.
 
 ## 5. Open the PR (1-Minute Briefing, <= 40 Lines)

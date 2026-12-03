@@ -27,7 +27,7 @@ from .dashboard import (
 )
 from .dispatcher import Dispatcher
 from .doctor import run_doctor, run_doctor_fix
-from .drivers import get_driver
+from .drivers import DriverError, get_driver
 from .github import GitHubClient
 from .intake import draft_issue, post_drafted_issue
 from .notify import Notifier
@@ -115,17 +115,21 @@ def cmd_review(args: argparse.Namespace) -> int:
     base = args.base or (repo.base_branch if repo else "main")
     driver = get_driver(config)
     gh = GitHubClient() if (repo and args.issue is not None) else None
-    result = run_review(
-        cwd=cwd,
-        base=base,
-        config=config,
-        driver=driver,
-        repo=repo,
-        issue_num=args.issue,
-        gh=gh,
-        telemetry=TelemetryStore(),
-        force=args.force,
-    )
+    try:
+        result = run_review(
+            cwd=cwd,
+            base=base,
+            config=config,
+            driver=driver,
+            repo=repo,
+            issue_num=args.issue,
+            gh=gh,
+            telemetry=TelemetryStore(),
+            force=args.force,
+        )
+    except DriverError as exc:
+        print(f"reviewer unavailable: {exc}", file=sys.stderr)
+        return 3
     print(json.dumps(result.to_dict(), indent=2))
     return 0 if result.is_clean else 2
 
