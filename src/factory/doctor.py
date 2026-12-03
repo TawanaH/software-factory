@@ -1,4 +1,4 @@
-"""Environment and configuration health check (`factory doctor`)."""
+"""Environment health check (`factory doctor`) and self-repair (`factory doctor --fix`)."""
 
 from __future__ import annotations
 
@@ -9,9 +9,10 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import config_home, load_factory_config, load_repo_configs, state_home
+from .config import DEFAULT_LABELS, config_home, load_factory_config, load_repo_configs, state_home
 from .drivers import get_driver
 from .github import GitHubClient
+from .onboard import LABEL_SPECS
 
 
 @dataclass
@@ -80,7 +81,7 @@ def run_doctor(home: Path | None = None) -> list[CheckItem]:
                 CheckItem(
                     "repos",
                     False,
-                    f"no repos in {cfg_dir / 'repos'} — copy templates/repo.example.md",
+                    f"no repos in {cfg_dir / 'repos'} — run `factory onboard <owner/repo>`",
                 )
             )
         else:
@@ -113,7 +114,7 @@ def run_doctor(home: Path | None = None) -> list[CheckItem]:
         except Exception as exc:  # noqa: BLE001
             checks.append(CheckItem("driver", False, str(exc)))
 
-    # 7. OS scheduler status (warn-only)
+    # 7. OS scheduler & dashboard service status (warn-only)
     system = platform.system().lower()
     if system == "linux":
         res = subprocess.run(
@@ -131,6 +132,24 @@ def run_doctor(home: Path | None = None) -> list[CheckItem]:
                 warn_only=True,
             )
         )
+        if config is not None and config.dashboard.enabled:
+            dres = subprocess.run(
+                ["systemctl", "--user", "is-active", "software-factory-dashboard.service"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            d_active = dres.returncode == 0
+            checks.append(
+                CheckItem(
+                    "dashboard",
+                    d_active,
+                    f"active ({config.dashboard.bind}:{config.dashboard.port})"
+                    if d_active
+                    else "dashboard service not active (run `factory install-schedule`)",
+                    warn_only=True,
+                )
+            )
     elif system == "darwin":
         plist = Path.home() / "Library" / "LaunchAgents" / "dev.software-factory.watch.plist"
         checks.append(
@@ -153,3 +172,75 @@ def run_doctor(home: Path | None = None) -> list[CheckItem]:
         checks.append(CheckItem("state", False, f"cannot create {sdir}: {exc}"))
 
     return checks
+
+
+def run_doctor_fix(home: Path | None = None) -> list[str]:
+    """Deterministically repair common factory drift: labels, orphan worktrees, stale threads."""
+    cfg_dir = home or config_home()
+    config = load_factory_config(cfg_dir)
+    repos = load_repo_configs(cfg_dir)
+    gh = GitHubClient()
+    driver = get_driver(config)
+    fixes: list[str] = []
+
+    for repo in repos:
+        # 1. Ensure all configured factory labels exist on GitHub.
+        for key, color, desc in LABEL_SPECS:
+            name = config.labels.get(key, DEFAULT_LABELS[key])
+            try:
+                gh.ensure_label(repo.name, name, color, desc)
+            except Exception as exc:  # noqa: BLE001
+                fixes.append(f"WARN label {repo.name} {name}: {exc}")
+        fixes.append(f"ensured {len(LABEL_SPECS)} labels on {repo.name}")
+
+        # 2. Prune orphan local worktrees for factory/issue-* branches with no open PR.
+        if repo.local_clone and repo.local_clone.exists():
+            res = subprocess.run(
+                ["git", "-C", str(repo.local_clone), "worktree", "list", "--porcelain"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            open_heads = {
+                str(p.get("headRefName") or "")
+                for p in gh.list_prs(repo.name, state="open")
+            }
+            active_issues: set[int] = set()
+            for key in ("in_progress", "pr_open", "blocked"):
+                for iss in gh.list_issues(repo.name, config.labels[key], state="open"):
+                    active_issues.add(int(iss["number"]))
+
+            current_wt: Path | None = None
+            for line in res.stdout.splitlines():
+                if line.startswith("worktree "):
+                    current_wt = Path(line[len("worktree ") :].strip())
+                elif line.startswith("branch ") and current_wt is not None:
+                    ref = line[len("branch ") :].strip()
+                    prefix = "refs/heads/factory/issue-"
+                    if ref.startswith(prefix):
+                        tail = ref[len(prefix) :]
+                        if tail.isdigit():
+                            inum = int(tail)
+                            branch = f"factory/issue-{inum}"
+                            if branch not in open_heads and inum not in active_issues:
+                                subprocess.run(
+                                    ["git", "-C", str(repo.local_clone), "worktree", "remove", "--force", str(current_wt)],
+                                    capture_output=True,
+                                    text=True,
+                                    check=False,
+                                )
+                                fixes.append(f"pruned orphan worktree {current_wt} ({repo.name}#{inum})")
+
+            # 3. Archive stale finished ADE threads for issues no longer active.
+            try:
+                for w in driver.list_workers(repo):
+                    if w.title.startswith(f"factory {repo.name}#"):
+                        tail = w.title.split("#", 1)[1].strip()
+                        if tail.isdigit() and int(tail) not in active_issues:
+                            archived = driver.archive_issue_threads(repo, int(tail))
+                            if archived:
+                                fixes.append(f"archived stale thread(s) for {repo.name}#{tail}")
+            except Exception:  # noqa: BLE001
+                pass
+
+    return fixes

@@ -21,6 +21,8 @@ DEFAULT_LABELS = {
     "pr_open": "factory:pr-open",
     "blocked": "factory:blocked",
     "complex": "factory:complex",
+    "urgent": "factory:urgent",
+    "auto_merge": "factory:auto-merge",
 }
 
 
@@ -104,12 +106,52 @@ class RetroConfig:
 
 
 @dataclass
+class DashboardConfig:
+    enabled: bool = True
+    bind: str = "127.0.0.1"  # "127.0.0.1", "tailscale", or explicit host/IP
+    port: int = 8765
+    poll_seconds: int = 15
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "DashboardConfig":
+        if not data:
+            return cls()
+        return cls(
+            enabled=bool(data.get("enabled", True)),
+            bind=str(data.get("bind") or "127.0.0.1").strip(),
+            port=int(data.get("port", 8765)),
+            poll_seconds=max(5, int(data.get("poll_seconds", 15))),
+        )
+
+
+DEFAULT_NOTIFY_EVENTS = ["pr_ready", "blocked", "escalated", "auto_merged"]
+
+
+@dataclass
+class NotificationConfig:
+    webhook_url: str = ""
+    events: list[str] = field(default_factory=lambda: list(DEFAULT_NOTIFY_EVENTS))
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "NotificationConfig":
+        if not data:
+            return cls()
+        events = data.get("events")
+        return cls(
+            webhook_url=str(data.get("webhook_url") or "").strip(),
+            events=[str(e).strip() for e in events] if isinstance(events, list) else list(DEFAULT_NOTIFY_EVENTS),
+        )
+
+
+@dataclass
 class FactoryConfig:
     driver: str = "t3"
     max_workers: int = 3
     stuck_timeout_hours: float = 4.0
+    crash_timeout_minutes: float = 15.0
     lgtm_ci_wait_hours: float = 1.0
     max_watch_retries: int = 3
+    max_auto_heals: int = 2
     worker_model: ModelConfig = field(
         default_factory=lambda: ModelConfig(
             provider="claudeAgent", model="claude-sonnet-5-5", options={"effort": "medium"}
@@ -133,6 +175,8 @@ class FactoryConfig:
     labels: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_LABELS))
     review: ReviewConfig = field(default_factory=ReviewConfig)
     retro: RetroConfig = field(default_factory=RetroConfig)
+    dashboard: DashboardConfig = field(default_factory=DashboardConfig)
+    notifications: NotificationConfig = field(default_factory=NotificationConfig)
     driver_options: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -144,8 +188,10 @@ class FactoryConfig:
             driver=str(data.get("driver", "t3")),
             max_workers=int(data.get("max_workers", 3)),
             stuck_timeout_hours=float(data.get("stuck_timeout_hours", 4.0)),
+            crash_timeout_minutes=float(data.get("crash_timeout_minutes", 15.0)),
             lgtm_ci_wait_hours=float(data.get("lgtm_ci_wait_hours", 1.0)),
             max_watch_retries=int(data.get("max_watch_retries", 3)),
+            max_auto_heals=int(data.get("max_auto_heals", 2)),
             worker_model=ModelConfig.from_dict(models.get("worker")),
             worker_complex_model=ModelConfig.from_dict(
                 models.get("worker_complex") or models.get("worker")
@@ -155,6 +201,8 @@ class FactoryConfig:
             labels=labels,
             review=ReviewConfig.from_dict(data.get("review")),
             retro=RetroConfig.from_dict(data.get("retro")),
+            dashboard=DashboardConfig.from_dict(data.get("dashboard")),
+            notifications=NotificationConfig.from_dict(data.get("notifications")),
             driver_options=dict(data.get("driver_options") or {}),
         )
 
@@ -163,6 +211,57 @@ class FactoryConfig:
 class PathReviewerRule:
     path_prefix: str
     reviewer: str
+
+
+@dataclass
+class PostMergeHook:
+    """Declarative post-merge trigger configured per repo.
+
+    Frontmatter formats supported under `post_merge_hooks:`:
+      - issue: owner/target-repo | Title template | Body template | label1,label2
+      - command: <shell command with {repo} {pr} {issue} {sha} {short_sha} {base} env/vars>
+    """
+
+    kind: str  # "issue" | "command"
+    target_repo: str = ""
+    title: str = ""
+    body: str = ""
+    labels: list[str] = field(default_factory=lambda: ["factory"])
+    command: str = ""
+
+
+def parse_post_merge_hook(entry: str) -> PostMergeHook | None:
+    text = entry.strip()
+    if not text:
+        return None
+    if text.startswith("command:"):
+        cmd = text[len("command:") :].strip()
+        return PostMergeHook(kind="command", command=cmd) if cmd else None
+    if text.startswith("issue:"):
+        rest = text[len("issue:") :].strip()
+        parts = [p.strip() for p in rest.split("|")]
+        if not parts or "/" not in parts[0]:
+            return None
+        target_repo = parts[0]
+        title = parts[1] if len(parts) > 1 and parts[1] else "Follow-up after {repo}#{pr}"
+        body = (
+            parts[2]
+            if len(parts) > 2 and parts[2]
+            else "Triggered by merged PR {pr_url} (`{short_sha}` on `{base}`)."
+        )
+        labels = (
+            [lbl.strip() for lbl in parts[3].split(",") if lbl.strip()]
+            if len(parts) > 3 and parts[3]
+            else ["factory"]
+        )
+        return PostMergeHook(
+            kind="issue",
+            target_repo=target_repo,
+            title=title,
+            body=body,
+            labels=labels,
+        )
+    return None
 
 
 @dataclass
@@ -176,10 +275,13 @@ class RepoConfig:
     branch_protection: bool = False
     require_human_approval: bool = False
     auto_merge_on_lgtm: bool = True
+    allow_auto_merge: bool = True
     preflight_commands: list[str] = field(default_factory=list)
     cleanup_commands: list[str] = field(default_factory=list)
     allowed_authors: list[str] = field(default_factory=list)
     protected_paths: list[PathReviewerRule] = field(default_factory=list)
+    protected_test_patterns: list[str] = field(default_factory=list)
+    post_merge_hooks: list[PostMergeHook] = field(default_factory=list)
     body: str = ""
 
     @property
@@ -294,6 +396,12 @@ def load_repo_config(path: Path) -> RepoConfig:
                 PathReviewerRule(path_prefix=text_entry.strip(), reviewer="a human reviewer")
             )
 
+    post_merge_hooks: list[PostMergeHook] = []
+    for entry in meta.get("post_merge_hooks") or []:
+        hook = parse_post_merge_hook(str(entry))
+        if hook is not None:
+            post_merge_hooks.append(hook)
+
     merge_method = str(meta.get("merge_method") or "squash").strip().lower()
     if merge_method not in {"merge", "squash", "rebase"}:
         raise ValueError(f"Invalid merge_method '{merge_method}' in {path}")
@@ -308,10 +416,15 @@ def load_repo_config(path: Path) -> RepoConfig:
         branch_protection=bool(meta.get("branch_protection", False)),
         require_human_approval=bool(meta.get("require_human_approval", False)),
         auto_merge_on_lgtm=bool(meta.get("auto_merge_on_lgtm", True)),
+        allow_auto_merge=bool(meta.get("allow_auto_merge", True)),
         preflight_commands=[str(c) for c in (meta.get("preflight_commands") or [])],
         cleanup_commands=[str(c) for c in (meta.get("cleanup_commands") or [])],
         allowed_authors=[str(a).strip() for a in (meta.get("allowed_authors") or []) if str(a).strip()],
         protected_paths=protected_paths,
+        protected_test_patterns=[
+            str(p).strip() for p in (meta.get("protected_test_patterns") or []) if str(p).strip()
+        ],
+        post_merge_hooks=post_merge_hooks,
         body=body,
     )
 

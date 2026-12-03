@@ -9,7 +9,23 @@ from pathlib import Path
 from typing import Any
 
 from ..config import FactoryConfig, ModelConfig, RepoConfig, factory_root
-from . import BaseDriver, DriverError
+from . import BaseDriver, DriverError, WorkerStatus
+
+_RUNNING_STATES = {"running", "starting", "queued", "preparing"}
+_FAILED_STATES = {"failed", "interrupted", "cancelled", "rolled_back"}
+
+
+def _normalize_t3_state(thread: dict[str, Any]) -> str:
+    if thread.get("settled"):
+        return "settled"
+    raw = str(thread.get("status") or "").lower()
+    if raw in _RUNNING_STATES:
+        return "running"
+    if raw in _FAILED_STATES:
+        return "failed"
+    if raw in {"idle", "completed", "waiting"}:
+        return "idle"
+    return "unknown"
 
 
 class T3Driver(BaseDriver):
@@ -57,7 +73,6 @@ class T3Driver(BaseDriver):
         res = self._run(["thread", "list", "--project", probe_project, "--json"], check=False)
         if res.returncode == 0:
             return True, "T3 Code server reachable"
-        # Fall back to checking whether `t3 status` reports a running server/service
         status_res = self._run(["status"], check=False)
         stderr = (res.stderr or res.stdout).strip()
         if "not found" in stderr.lower() and "project" in stderr.lower():
@@ -66,11 +81,7 @@ class T3Driver(BaseDriver):
             return True, "T3 Code service running"
         return False, stderr or "T3 Code server is not running"
 
-    def find_worker(self, repo: RepoConfig, title: str) -> str | None:
-        matches = self._find_threads_by_titles(repo, {title})
-        return matches[0] if matches else None
-
-    def _find_threads_by_titles(self, repo: RepoConfig, titles: set[str]) -> list[str]:
+    def _list_raw_threads(self, repo: RepoConfig) -> list[dict[str, Any]]:
         project = self._project_arg(repo)
         res = self._run(["thread", "list", "--project", project, "--json"], check=False)
         if res.returncode != 0 or not res.stdout.strip():
@@ -81,37 +92,60 @@ class T3Driver(BaseDriver):
             return []
         if not isinstance(threads, list):
             return []
+        return [t for t in threads if isinstance(t, dict) and not t.get("archived")]
+
+    def list_workers(self, repo: RepoConfig) -> list[WorkerStatus]:
+        workers: list[WorkerStatus] = []
+        for thread in self._list_raw_threads(repo):
+            title = str(thread.get("title") or "")
+            if not title.startswith("factory "):
+                continue
+            tid = str(thread.get("threadId") or thread.get("id") or "")
+            if not tid:
+                continue
+            workers.append(
+                WorkerStatus(
+                    ref=tid,
+                    title=title,
+                    state=_normalize_t3_state(thread),
+                    model=str(thread.get("model") or ""),
+                    provider=str(thread.get("providerInstanceId") or ""),
+                    settled=bool(thread.get("settled", False)),
+                    link=str(thread.get("link") or ""),
+                    updated_at=str(thread.get("updatedAt") or ""),
+                )
+            )
+        return workers
+
+    def find_worker(self, repo: RepoConfig, title: str) -> str | None:
+        matches = self._find_threads_by_titles(repo, {title})
+        return matches[0] if matches else None
+
+    def _find_threads_by_titles(self, repo: RepoConfig, titles: set[str]) -> list[str]:
         found: list[str] = []
-        for thread in threads:
-            if not isinstance(thread, dict):
-                continue
-            if thread.get("archived"):
-                continue
+        for thread in self._list_raw_threads(repo):
             if thread.get("title") in titles:
                 tid = thread.get("threadId") or thread.get("id")
                 if tid:
                     found.append(str(tid))
         return found
 
-    def archive_issue_threads(self, repo: RepoConfig, issue_num: int) -> list[str]:
-        titles = {f"factory {repo.name}#{issue_num}", f"factory review {repo.name}#{issue_num}"}
-        thread_ids = self._find_threads_by_titles(repo, titles)
+    def archive_threads_by_ids(self, repo: RepoConfig, thread_ids: list[str], label: str = "cleanup") -> list[str]:
         if not thread_ids:
             return []
         project = self._project_arg(repo)
         id_lines = "\n".join(f"- {tid}" for tid in thread_ids)
         prompt = (
-            f"PR for {repo.name}#{issue_num} is finished. Archive each T3 thread below by calling "
-            "`t3_thread_organize` with `action: \"archive\"` and the exact `threadId`, then archive "
-            "this cleanup thread itself (`t3_thread_organize` with `action: \"archive\"`, omitting `threadId`), "
-            "and reply `DONE`.\n\n"
+            f"Archive each T3 thread below by calling `t3_thread_organize` with `action: \"archive\"` "
+            "and the exact `threadId`, then archive this cleanup thread itself "
+            "(`t3_thread_organize` with `action: \"archive\"`, omitting `threadId`), and reply `DONE`.\n\n"
             f"Thread IDs to archive:\n{id_lines}\n"
         )
         args = [
             "thread",
             "start",
             "--title",
-            f"factory archive {repo.name}#{issue_num}",
+            f"factory archive {label}",
             *self._model_flags(self.config.retro_model),
             "--json",
             project,
@@ -119,6 +153,11 @@ class T3Driver(BaseDriver):
         ]
         res = self._run(args, stdin_text=prompt, check=False)
         return thread_ids if res.returncode == 0 else []
+
+    def archive_issue_threads(self, repo: RepoConfig, issue_num: int) -> list[str]:
+        titles = {f"factory {repo.name}#{issue_num}", f"factory review {repo.name}#{issue_num}"}
+        thread_ids = self._find_threads_by_titles(repo, titles)
+        return self.archive_threads_by_ids(repo, thread_ids, label=f"{repo.name}#{issue_num}")
 
     def _model_flags(self, model: ModelConfig) -> list[str]:
         flags: list[str] = []
@@ -141,7 +180,6 @@ class T3Driver(BaseDriver):
         model: ModelConfig,
     ) -> str:
         project = self._project_arg(repo)
-        # Ensure origin/<start_branch> is fresh in local_clone if configured.
         if repo.local_clone and repo.local_clone.exists():
             subprocess.run(
                 ["git", "-C", str(repo.local_clone), "fetch", "origin", start_branch],

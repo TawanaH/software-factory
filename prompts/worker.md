@@ -59,7 +59,7 @@ Closes #<ISSUE>
 - <only non-obvious rejected alternatives a reviewer would ask about; drop section if none>
 
 ## Verification & Diff Summary
-<concise output of `factory preflight` + independent review verdict>
+<concise output of `factory preflight` + `Independent review: clean` (or `skipped`)>
 
 ## Not done / Out of scope
 - <unrelated observations, or drop if none>
@@ -123,3 +123,15 @@ When woken by the dispatcher with `OLD_BASE` and `START` after a parent PR was m
    (If `origin/$OLD_BASE` was already deleted, identify the fork commit cleanly and rebase onto `origin/$START`.)
 2. Resolve any conflicts minimally. If conflicts require a product/design decision, abort rebase and finish with **Ending B**.
 3. Run `factory preflight`, push with `git push --force-with-lease origin factory/issue-$ISSUE`, wait for CI (step 6), and finish with **Ending A** (commenting `🏭 Rebased onto \`$START\` after parent merge: <PR url>`).
+
+## Conflict & CI-Heal Mode
+When woken by the dispatcher after merge conflicts, late CI failure, or `/rebase`:
+1. Fetch `origin/$START` and rebase cleanly (`git fetch origin "$START" && git rebase "origin/$START"`). If conflicts require a product/design decision, abort rebase (`git rebase --abort`) and finish with **Ending B**.
+2. If CI failed, inspect failing logs with `gh run view --log-failed`, fix the root cause (apply `question-the-assumption.md` if this is attempt #2), and add/update tests pinning the fix.
+3. Run `factory preflight`, push (`git push --force-with-lease origin factory/issue-$ISSUE` after rebase, or normal `git push`), wait for CI (step 6), and finish with **Ending A** (swapping `factory:in-progress` → `factory:pr-open`).
+
+## Split Mode (`/split`)
+When woken by the dispatcher via `/split`:
+1. Inspect the issue and codebase to break the work into 2–5 small, independently shippable child issues.
+2. Create each child issue with crisp `Done when` criteria, link them as sub-issues (or `blocked_by` chain where ordered), and label leaf issues `factory`.
+3. Comment on the parent issue starting with `🏭 ` listing the created child issues, remove `factory:in-progress` from the parent issue, and settle your thread.

@@ -1,4 +1,10 @@
-"""Cross-platform scheduler installer: Linux systemd --user & macOS launchd."""
+"""Cross-platform scheduler installer: Linux systemd --user & macOS launchd.
+
+Manages:
+  - 1-minute watcher timer/agent
+  - daily retro timer/agent (when retro.enabled)
+  - lightweight Mission Control dashboard service (when dashboard.enabled)
+"""
 
 from __future__ import annotations
 
@@ -13,6 +19,7 @@ from .config import FactoryConfig, factory_root, state_home
 
 MAC_WATCH_LABEL = "dev.software-factory.watch"
 MAC_RETRO_LABEL = "dev.software-factory.retro"
+MAC_DASHBOARD_LABEL = "dev.software-factory.dashboard"
 
 
 def default_path_env() -> str:
@@ -74,6 +81,21 @@ def render_systemd_units(
             "[Install]\n"
             "WantedBy=timers.target\n"
         )
+    if config.dashboard.enabled:
+        units["software-factory-dashboard.service"] = (
+            "[Unit]\n"
+            "Description=Software factory Mission Control live web UI\n"
+            "After=network-online.target\n\n"
+            "[Service]\n"
+            "Type=simple\n"
+            f"Environment=PATH={path_env}\n"
+            f"ExecStart={factory_bin} dashboard --serve --bind {config.dashboard.bind} "
+            f"--port {config.dashboard.port} --poll {config.dashboard.poll_seconds}\n"
+            "Restart=on-failure\n"
+            "RestartSec=5\n\n"
+            "[Install]\n"
+            "WantedBy=default.target\n"
+        )
     return units
 
 
@@ -108,6 +130,27 @@ def render_launchd_plists(
             "StandardErrorPath": str(log_dir / "retro.stderr.log"),
         }
         plists[f"{MAC_RETRO_LABEL}.plist"] = plistlib.dumps(retro_plist)
+    if config.dashboard.enabled:
+        dash_plist = {
+            "Label": MAC_DASHBOARD_LABEL,
+            "ProgramArguments": [
+                str(factory_bin),
+                "dashboard",
+                "--serve",
+                "--bind",
+                config.dashboard.bind,
+                "--port",
+                str(config.dashboard.port),
+                "--poll",
+                str(config.dashboard.poll_seconds),
+            ],
+            "RunAtLoad": True,
+            "KeepAlive": True,
+            "EnvironmentVariables": env,
+            "StandardOutPath": str(log_dir / "dashboard.stdout.log"),
+            "StandardErrorPath": str(log_dir / "dashboard.stderr.log"),
+        }
+        plists[f"{MAC_DASHBOARD_LABEL}.plist"] = plistlib.dumps(dash_plist)
     return plists
 
 
@@ -143,6 +186,16 @@ def install_schedule(
                 check=True,
             )
             logs.append("enabled software-factory-retro.timer")
+        if config.dashboard.enabled:
+            subprocess.run(
+                ["systemctl", "--user", "enable", "--now", "software-factory-dashboard.service"],
+                check=True,
+            )
+            subprocess.run(
+                ["systemctl", "--user", "restart", "software-factory-dashboard.service"],
+                check=True,
+            )
+            logs.append("enabled software-factory-dashboard.service")
         return logs
 
     if system == "darwin":
@@ -172,12 +225,13 @@ def install_schedule(
                 check=False,
             )
             if res.returncode != 0:
-                # Fallback for older launchctl sessions
                 subprocess.run(["launchctl", "load", "-w", str(plist_path)], check=True)
             logs.append(f"loaded {plist_path}")
         return logs
 
-    raise RuntimeError(f"Unsupported OS for schedule install: {system}. Use cron to run '{factory_bin} watch' every minute.")
+    raise RuntimeError(
+        f"Unsupported OS for schedule install: {system}. Use cron to run '{factory_bin} watch' every minute."
+    )
 
 
 def uninstall_schedule(os_name: str | None = None) -> list[str]:
@@ -186,13 +240,18 @@ def uninstall_schedule(os_name: str | None = None) -> list[str]:
 
     if system == "linux":
         dest = Path.home() / ".config" / "systemd" / "user"
-        for unit in ("software-factory-watch.timer", "software-factory-retro.timer"):
+        for unit in (
+            "software-factory-watch.timer",
+            "software-factory-retro.timer",
+            "software-factory-dashboard.service",
+        ):
             subprocess.run(["systemctl", "--user", "disable", "--now", unit], check=False)
         for name in (
             "software-factory-watch.service",
             "software-factory-watch.timer",
             "software-factory-retro.service",
             "software-factory-retro.timer",
+            "software-factory-dashboard.service",
         ):
             p = dest / name
             if p.exists():
@@ -204,7 +263,7 @@ def uninstall_schedule(os_name: str | None = None) -> list[str]:
     if system == "darwin":
         dest = Path.home() / "Library" / "LaunchAgents"
         uid = str(os.getuid())
-        for label in (MAC_WATCH_LABEL, MAC_RETRO_LABEL):
+        for label in (MAC_WATCH_LABEL, MAC_RETRO_LABEL, MAC_DASHBOARD_LABEL):
             plist_path = dest / f"{label}.plist"
             subprocess.run(
                 ["launchctl", "bootout", f"gui/{uid}/{label}"],

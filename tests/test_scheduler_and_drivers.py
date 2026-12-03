@@ -30,12 +30,14 @@ class TestSchedulerAndDrivers(unittest.TestCase):
     def test_render_launchd_plists(self) -> None:
         cfg = FactoryConfig()
         plists = render_launchd_plists(Path("/opt/software-factory/bin/factory"), cfg, Path("/tmp/logs"))
-        self.assertEqual(len(plists), 2)
+        self.assertEqual(len(plists), 3)
         watch = plistlib.loads(plists["dev.software-factory.watch.plist"])
         self.assertEqual(watch["StartInterval"], 60)
         self.assertEqual(watch["ProgramArguments"], ["/opt/software-factory/bin/factory", "watch"])
         retro = plistlib.loads(plists["dev.software-factory.retro.plist"])
         self.assertEqual(retro["StartCalendarInterval"], {"Hour": 21, "Minute": 0})
+        dash = plistlib.loads(plists["dev.software-factory.dashboard.plist"])
+        self.assertTrue(dash["KeepAlive"])
 
     def test_t3_driver_helpers(self) -> None:
         drv = T3Driver(FactoryConfig())
@@ -123,14 +125,14 @@ class TestSchedulerAndDrivers(unittest.TestCase):
             self.assertTrue((Path(tmp) / "cfg" / "config.json").exists())
 
             res_status = subprocess.run(
-                [str(bin_path), "status"],
+                [str(bin_path), "status", "--offline"],
                 env=env,
                 capture_output=True,
                 text=True,
                 check=False,
             )
             self.assertEqual(res_status.returncode, 0, res_status.stderr)
-            self.assertIn("software-factory v2.0.0", res_status.stdout)
+            self.assertIn("software-factory v3.0.0", res_status.stdout)
 
 
 if __name__ == "__main__":

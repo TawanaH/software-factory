@@ -2,15 +2,19 @@
 
 Workers run `factory preflight` before invoking the independent reviewer or
 opening a PR. It enforces mechanical constraints:
+  - newly added secret / credential leaks and .env files
   - newly added stub markers (TODO, FIXME, NotImplementedError, etc.)
+  - test-integrity checks (added skip markers, deleted test files, protected test patterns)
   - lint/type suppression callouts and AI attribution checks
   - dependency manifest change callouts
+  - 10-second deterministic PR risk scorecard (LOW / MEDIUM / HIGH)
   - repo-configured lint, typecheck, and test commands
 And prints a clean Markdown Evidence block ready for the PR description.
 """
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import re
 import subprocess
@@ -44,6 +48,23 @@ LINT_SUPPRESSION_PATTERNS = [
     re.compile(r"//\s*nolint\b"),
 ]
 
+SECRET_PATTERNS = [
+    ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("github-token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
+    ("api-secret-key", re.compile(r"\b(?:sk-(?:ant-|proj-|live_)[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{35})\b")),
+    ("private-key-pem", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
+]
+
+TEST_SKIP_PATTERNS = [
+    re.compile(r"@pytest\.mark\.skip(?:if)?\b"),
+    re.compile(r"\bpytest\.skip\s*\("),
+    re.compile(r"@unittest\.skip(?:If|Unless)?\b"),
+    re.compile(r"\b(?:it|test|describe)\.skip\s*\("),
+    re.compile(r"\bx(?:it|test|describe)\s*\("),
+    re.compile(r"#\[ignore\b"),
+    re.compile(r"\bt\.Skip(?:f|Now)?\s*\("),
+]
+
 DEPENDENCY_FILES = {
     "package.json",
     "package-lock.json",
@@ -63,6 +84,39 @@ DEPENDENCY_FILES = {
     "Gemfile.lock",
 }
 
+SENSITIVE_PATH_TOKENS = (
+    ".github/workflows/",
+    "auth",
+    "security",
+    "permission",
+    "migration",
+    "alembic",
+    "schema",
+    "deploy",
+    "infra",
+    "terraform",
+    "dockerfile",
+)
+
+
+def _is_test_file(path: str) -> bool:
+    low = path.lower()
+    name = Path(low).name
+    return (
+        "/tests/" in f"/{low}"
+        or "/test/" in f"/{low}"
+        or "/__tests__/" in f"/{low}"
+        or name.startswith("test_")
+        or name.endswith(("_test.py", "_test.go", ".test.ts", ".test.tsx", ".test.js", ".spec.ts", ".spec.js"))
+    )
+
+
+def _is_env_secret_file(path: str) -> bool:
+    name = Path(path).name.lower()
+    if name in {".env.example", ".env.sample", ".env.template", ".env.dist"}:
+        return False
+    return name == ".env" or name.startswith(".env.")
+
 
 @dataclass
 class CommandCheck:
@@ -79,6 +133,16 @@ class StubFinding:
 
 
 @dataclass
+class RiskScore:
+    level: str  # "LOW" | "MEDIUM" | "HIGH"
+    score: int
+    reasons: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"level": self.level, "score": self.score, "reasons": self.reasons}
+
+
+@dataclass
 class PreflightReport:
     base_ref: str
     files_changed: list[str]
@@ -86,7 +150,12 @@ class PreflightReport:
     lines_deleted: int
     stubs: list[StubFinding] = field(default_factory=list)
     suppressions: list[StubFinding] = field(default_factory=list)
+    secrets: list[StubFinding] = field(default_factory=list)
+    test_skips: list[StubFinding] = field(default_factory=list)
+    deleted_test_files: list[str] = field(default_factory=list)
+    protected_tests_touched: list[str] = field(default_factory=list)
     dependency_files_touched: list[str] = field(default_factory=list)
+    risk: RiskScore = field(default_factory=lambda: RiskScore(level="LOW", score=0))
     command_checks: list[CommandCheck] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -107,8 +176,13 @@ class PreflightReport:
             "lines_added": self.lines_added,
             "lines_deleted": self.lines_deleted,
             "total_changed_lines": self.total_changed_lines,
+            "risk": self.risk.to_dict(),
             "stubs": [{"file": s.file, "line": s.line_preview} for s in self.stubs],
             "suppressions": [{"file": s.file, "line": s.line_preview} for s in self.suppressions],
+            "secrets": [{"file": s.file, "line": s.line_preview} for s in self.secrets],
+            "test_skips": [{"file": s.file, "line": s.line_preview} for s in self.test_skips],
+            "deleted_test_files": self.deleted_test_files,
+            "protected_tests_touched": self.protected_tests_touched,
             "dependency_files_touched": self.dependency_files_touched,
             "command_checks": [
                 {
@@ -124,8 +198,10 @@ class PreflightReport:
         }
 
     def render_markdown(self) -> str:
+        risk_reason = f" ({', '.join(self.risk.reasons)})" if self.risk.reasons else ""
         lines = [
             "### Verification & Diff Summary",
+            f"- **Risk:** **{self.risk.level}**{risk_reason}",
             f"- **Diff:** `{len(self.files_changed)}` files, `+{self.lines_added} / -{self.lines_deleted}` lines",
         ]
         if self.command_checks:
@@ -137,6 +213,22 @@ class PreflightReport:
         if self.dependency_files_touched:
             lines.append(
                 f"- **Dependencies touched:** {', '.join(f'`{f}`' for f in self.dependency_files_touched)}"
+            )
+        if self.secrets:
+            lines.append(f"- **Potential secrets detected:** {len(self.secrets)}")
+            for s in self.secrets[:10]:
+                lines.append(f"  - `{s.file}`: `{s.line_preview}`")
+        if self.test_skips:
+            lines.append(f"- **Test skips added:** {len(self.test_skips)}")
+            for s in self.test_skips[:10]:
+                lines.append(f"  - `{s.file}`: `{s.line_preview}`")
+        if self.deleted_test_files:
+            lines.append(
+                f"- **Deleted test files:** {', '.join(f'`{f}`' for f in self.deleted_test_files)}"
+            )
+        if self.protected_tests_touched:
+            lines.append(
+                f"- **Protected test files modified:** {', '.join(f'`{f}`' for f in self.protected_tests_touched)}"
             )
         if self.stubs:
             lines.append(f"- **Stub markers detected:** {len(self.stubs)}")
@@ -222,6 +314,134 @@ def scan_lint_suppressions(cwd: Path, base_ref: str) -> list[StubFinding]:
     return _scan_added_diff_lines(cwd, base_ref, LINT_SUPPRESSION_PATTERNS)
 
 
+def scan_added_secrets(cwd: Path, base_ref: str, files_changed: list[str]) -> list[StubFinding]:
+    findings: list[StubFinding] = []
+    for path in files_changed:
+        if _is_env_secret_file(path):
+            findings.append(StubFinding(file=path, line_preview="staged .env file"))
+
+    res = subprocess.run(
+        ["git", "-C", str(cwd), "diff", "-U0", f"{base_ref}...HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    current_file = ""
+    for line in res.stdout.splitlines():
+        if line.startswith("+++ b/"):
+            current_file = line[6:].strip()
+            continue
+        if not line.startswith("+") or line.startswith("+++"):
+            continue
+        content = line[1:]
+        for kind, pat in SECRET_PATTERNS:
+            if pat.search(content):
+                # Never echo raw secret values in logs or PR bodies.
+                findings.append(StubFinding(file=current_file, line_preview=f"matched {kind} pattern (redacted)"))
+                break
+    return findings
+
+
+def scan_test_skips(cwd: Path, base_ref: str) -> list[StubFinding]:
+    raw = _scan_added_diff_lines(cwd, base_ref, TEST_SKIP_PATTERNS)
+    return [f for f in raw if _is_test_file(f.file)]
+
+
+def scan_deleted_test_files(cwd: Path, base_ref: str) -> list[str]:
+    res = subprocess.run(
+        ["git", "-C", str(cwd), "diff", "--diff-filter=D", "--name-only", f"{base_ref}...HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return [p.strip() for p in res.stdout.splitlines() if p.strip() and _is_test_file(p.strip())]
+
+
+def scan_protected_test_files(files_changed: list[str], patterns: list[str]) -> list[str]:
+    if not patterns:
+        return []
+    matched: list[str] = []
+    for path in files_changed:
+        if any(fnmatch.fnmatch(path, pat) or fnmatch.fnmatch(Path(path).name, pat) for pat in patterns):
+            matched.append(path)
+    return matched
+
+
+def compute_risk_score(
+    files_changed: list[str],
+    total_changed_lines: int,
+    dep_files: list[str],
+    secrets: list[StubFinding],
+    test_skips: list[StubFinding],
+    deleted_test_files: list[str],
+    protected_tests_touched: list[str],
+    repo: RepoConfig | None = None,
+) -> RiskScore:
+    score = 0
+    reasons: list[str] = []
+
+    if secrets:
+        score += 5
+        reasons.append("potential secret detected")
+
+    if repo and repo.protected_paths:
+        for rule in repo.protected_paths:
+            prefix = rule.path_prefix.lstrip("/")
+            if any(f.startswith(prefix) for f in files_changed):
+                score += 5
+                reasons.append(f"protected path `{rule.path_prefix}`")
+                break
+
+    if protected_tests_touched:
+        score += 4
+        reasons.append("protected test modified")
+
+    if test_skips or deleted_test_files:
+        score += 3
+        reasons.append("tests skipped or deleted")
+
+    if dep_files:
+        score += 2
+        reasons.append("dependencies changed")
+
+    sensitive_hits = [
+        f for f in files_changed if any(tok in f.lower() for tok in SENSITIVE_PATH_TOKENS)
+    ]
+    if sensitive_hits:
+        score += 2
+        reasons.append("sensitive/CI/auth/infra paths")
+
+    if len(files_changed) >= 15 or total_changed_lines >= 500:
+        score += 2
+        reasons.append("broad blast radius")
+    elif len(files_changed) >= 8 or total_changed_lines >= 250:
+        score += 1
+        reasons.append("moderate diff size")
+
+    non_doc_code = [
+        f
+        for f in files_changed
+        if not _is_test_file(f) and not f.lower().endswith((".md", ".txt", ".rst"))
+    ]
+    tests_updated = any(_is_test_file(f) for f in files_changed)
+    if non_doc_code and not tests_updated and total_changed_lines > 25:
+        score += 2
+        reasons.append("no tests updated")
+    elif tests_updated and not reasons:
+        reasons.append("tests updated")
+
+    if score >= 5:
+        level = "HIGH"
+    elif score >= 2:
+        level = "MEDIUM"
+    else:
+        level = "LOW"
+        if not reasons:
+            reasons.append("small scoped change")
+
+    return RiskScore(level=level, score=score, reasons=reasons)
+
+
 def scan_commit_attributions(cwd: Path, base_ref: str) -> list[str]:
     res = subprocess.run(
         ["git", "-C", str(cwd), "log", "--format=%h %B%x1e", f"{base_ref}..HEAD"],
@@ -252,14 +472,51 @@ def run_preflight(
 
     stubs = scan_added_stubs(cwd, base_ref)
     suppressions = scan_lint_suppressions(cwd, base_ref)
+    secrets = scan_added_secrets(cwd, base_ref, files)
+    test_skips = scan_test_skips(cwd, base_ref)
+    deleted_tests = scan_deleted_test_files(cwd, base_ref)
+    protected_tests = scan_protected_test_files(files, repo.protected_test_patterns if repo else [])
     dep_files = [f for f in files if Path(f).name in DEPENDENCY_FILES]
     attribution_commits = scan_commit_attributions(cwd, base_ref)
+
+    risk = compute_risk_score(
+        files_changed=files,
+        total_changed_lines=added + deleted,
+        dep_files=dep_files,
+        secrets=secrets,
+        test_skips=test_skips,
+        deleted_test_files=deleted_tests,
+        protected_tests_touched=protected_tests,
+        repo=repo,
+    )
 
     errors: list[str] = []
     warnings: list[str] = []
 
     if added + deleted == 0:
         warnings.append(f"Diff against {base_ref} is empty.")
+
+    if secrets:
+        errors.append(
+            f"Potential secret/credential leak detected in {len(secrets)} location(s). "
+            "Remove secrets and .env files before pushing."
+        )
+
+    if protected_tests:
+        errors.append(
+            f"Protected test file(s) modified: {', '.join(protected_tests)}. "
+            "Fix the underlying code rather than loosening invariant tests."
+        )
+
+    if test_skips:
+        warnings.append(
+            f"Added {len(test_skips)} test skip marker(s). Do not silence failing tests."
+        )
+
+    if deleted_tests:
+        warnings.append(
+            f"Deleted {len(deleted_tests)} test file(s): {', '.join(deleted_tests)}. Verify coverage wasn't weakened."
+        )
 
     if stubs:
         msg = f"Found {len(stubs)} newly added stub/TODO marker(s) in the diff."
@@ -307,7 +564,12 @@ def run_preflight(
         lines_deleted=deleted,
         stubs=stubs,
         suppressions=suppressions,
+        secrets=secrets,
+        test_skips=test_skips,
+        deleted_test_files=deleted_tests,
+        protected_tests_touched=protected_tests,
         dependency_files_touched=dep_files,
+        risk=risk,
         command_checks=checks,
         errors=errors,
         warnings=warnings,

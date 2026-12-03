@@ -1,24 +1,27 @@
 """Zero-token deterministic dispatcher.
 
-Executes the 6-step orchestration pass across all configured repos:
-  1. Merge LGTM-approved PRs (respecting chains, protected paths, branch protection, CI)
-  2. Clean up merged/closed PRs (retarget stacked children + wake for rebase if needed,
-     delete remote branch, remove local worktree, close issue)
-  3. Sweep stuck workers (> stuck_timeout_hours in factory:in-progress)
-  4. Unblock answered factory:blocked issues
-  5. Route unhandled PR review feedback back to workers
-  6. Pick up new factory-labeled issues (with sub-issue & blocked_by chain support)
+Executes the self-healing orchestration pass across all configured repos:
+  0. Execute GitHub comment slash commands (/rebase, /escalate, /retry, /pause, /cancel, /split)
+  1. Reconcile desynced labels, crashed workers, conflicting PRs, and late CI failures
+  2. Merge LGTM-approved or opt-in auto-merge PRs (respecting chains, protected paths, CI, safety)
+  3. Clean up merged/closed PRs across all factory states + run declarative post-merge hooks
+  4. Sweep stuck workers (> stuck_timeout_hours in factory:in-progress)
+  5. Unblock answered factory:blocked issues
+  6. Route unhandled PR review feedback back to workers
+  7. Pick up new factory-labeled issues using urgent priority + cross-repo fair-share round-robin
 """
 
 from __future__ import annotations
 
+import os
+import re
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import FactoryConfig, ModelConfig, RepoConfig, factory_root
-from .drivers import BaseDriver, worktree_path_for
+from .config import FactoryConfig, ModelConfig, PostMergeHook, RepoConfig, factory_root
+from .drivers import BaseDriver, WorkerStatus, worktree_path_for
 from .github import (
     BOT_PREFIX,
     GitHubClient,
@@ -26,8 +29,15 @@ from .github import (
     is_bot_comment,
     is_lgtm,
     parse_iso,
+    parse_slash_command,
 )
+from .notify import Notifier
 from .telemetry import TelemetryStore
+
+AUTO_HEAL_MARKER = f"{BOT_PREFIX} Auto-heal"
+CRASH_RETRY_MARKER = f"{BOT_PREFIX} Auto-heal (crash retry)"
+AUTO_MERGE_BLOCKED_MARKER = f"{BOT_PREFIX} Not auto-merging:"
+SLASH_HANDLED_MARKER = f"{BOT_PREFIX} Command"
 
 
 def worker_title(repo_name: str, issue_num: int) -> str:
@@ -97,6 +107,22 @@ def _latest_commit_info(pr: dict[str, Any]) -> tuple[str | None, datetime | None
     return sha, dt
 
 
+def _pr_body_confirms_clean_review(body: str) -> bool:
+    low = (body or "").lower()
+    patterns = [
+        r"independent\s+review\s*:?\s*\*?\*?(?:clean|skipped)",
+        r"reviewer\s+verdict\s*:?\s*\*?\*?(?:clean|skipped)",
+        r"factory\s+review\s*:?\s*\*?\*?(?:clean|skipped)",
+        r"verdict\s*:?\s*`?(?:clean|skipped)`?",
+    ]
+    return any(re.search(pat, low) for pat in patterns)
+
+
+def _pr_body_has_high_risk(body: str) -> bool:
+    low = (body or "").lower()
+    return bool(re.search(r"risk\s*:?\s*\*?\*?high\b", low))
+
+
 class Dispatcher:
     def __init__(
         self,
@@ -105,6 +131,7 @@ class Dispatcher:
         gh: GitHubClient,
         driver: BaseDriver,
         telemetry: TelemetryStore | None = None,
+        notifier: Notifier | None = None,
         now_fn: Callable[[], datetime] | None = None,
         factory_dir: Path | None = None,
     ) -> None:
@@ -113,6 +140,7 @@ class Dispatcher:
         self.gh = gh
         self.driver = driver
         self.telemetry = telemetry or TelemetryStore()
+        self.notifier = notifier or Notifier(config.notifications)
         self.now_fn = now_fn or (lambda: datetime.now(timezone.utc))
         self.factory_dir = factory_dir or factory_root()
         self.labels = config.labels
@@ -133,6 +161,20 @@ class Dispatcher:
                 errors.append(f"count in-progress {repo.name}: {exc}")
 
         for repo in self.repos:
+            in_progress_count = self._run_step_with_count(
+                actions,
+                errors,
+                f"{repo.name}:commands",
+                lambda r=repo, c=in_progress_count: self._handle_slash_commands(r, owner, c),
+                in_progress_count,
+            )
+            in_progress_count = self._run_step_with_count(
+                actions,
+                errors,
+                f"{repo.name}:reconcile",
+                lambda r=repo, c=in_progress_count: self._reconcile_states(r, owner, c),
+                in_progress_count,
+            )
             self._run_step(
                 actions, errors, f"{repo.name}:merge", lambda r=repo: self._merge_approved_prs(r, owner)
             )
@@ -164,13 +206,15 @@ class Dispatcher:
                 lambda r=repo, c=in_progress_count: self._route_review_feedback(r, owner, c),
                 in_progress_count,
             )
-            in_progress_count = self._run_step_with_count(
-                actions,
-                errors,
-                f"{repo.name}:pickup",
-                lambda r=repo, c=in_progress_count: self._pickup_new_issues(r, owner, c),
-                in_progress_count,
-            )
+
+        # Fair-share round-robin + urgent priority lane across all repos.
+        in_progress_count = self._run_step_with_count(
+            actions,
+            errors,
+            "global:pickup",
+            lambda c=in_progress_count: self._pickup_new_issues_fair_share(owner, c),
+            in_progress_count,
+        )
 
         if errors:
             for err in errors:
@@ -205,14 +249,447 @@ class Dispatcher:
             errors.append(f"{label}: {exc}")
             return current_count
 
+    def _get_worker_status(self, repo: RepoConfig, title: str) -> WorkerStatus | None:
+        fn = getattr(self.driver, "get_worker_status", None)
+        if not callable(fn):
+            return None
+        try:
+            return fn(repo, title)
+        except Exception:  # noqa: BLE001
+            return None
+
     # ------------------------------------------------------------------
-    # 1. Merge approved PRs
+    # 0. GitHub Slash Commands (/rebase, /escalate, /retry, /pause, /cancel, /split)
+    # ------------------------------------------------------------------
+    def _handle_slash_commands(
+        self, repo: RepoConfig, owner: str, in_progress_count: int
+    ) -> tuple[list[str], int]:
+        actions: list[str] = []
+        trusted = self._trusted_authors(repo, owner)
+
+        seen_nums: set[int] = set()
+        active_issues: list[dict[str, Any]] = []
+        for key in ("in_progress", "pr_open", "blocked"):
+            for issue in self.gh.list_issues(repo.name, self.labels[key], state="open"):
+                num = int(issue["number"])
+                if num not in seen_nums:
+                    seen_nums.add(num)
+                    active_issues.append(issue)
+
+        for issue in sorted(active_issues, key=lambda i: int(i["number"])):
+            num = int(issue["number"])
+            labels = _label_names(issue)
+            open_prs = self.gh.list_prs(repo.name, state="open", head=branch_for_issue(num))
+            pr = open_prs[0] if open_prs else None
+            pr_num = int(pr["number"]) if pr else None
+
+            cmd_info = self._find_unhandled_slash_command(repo.name, num, pr_num, trusted)
+            if cmd_info is None:
+                continue
+
+            cmd, arg, source, comment_id = cmd_info
+            tag = f"[cmd:{source}:{comment_id}]"
+
+            if cmd == "pause":
+                if self.labels["in_progress"] in labels:
+                    in_progress_count = max(0, in_progress_count - 1)
+                self.gh.edit_issue_labels(
+                    repo.name,
+                    num,
+                    add=[self.labels["blocked"]],
+                    remove=[self.labels["in_progress"], self.labels["pr_open"], self.labels["queue"]],
+                )
+                self._reply_command(repo.name, num, pr_num, source, f"{SLASH_HANDLED_MARKER} `/pause` applied {tag}. Reply here to resume.")
+                self.telemetry.record("slash_command", repo=repo.name, issue=num, command=cmd)
+                actions.append(f"cmd-pause {repo.name}#{num}")
+                continue
+
+            if cmd == "cancel":
+                if self.labels["in_progress"] in labels:
+                    in_progress_count = max(0, in_progress_count - 1)
+                remove_labels = [
+                    lbl for lbl in self.labels.values() if lbl in labels
+                ]
+                self.gh.edit_issue_labels(repo.name, num, remove=remove_labels)
+                self._remove_local_worktree(repo, num, branch_for_issue(num))
+                self.driver.archive_issue_threads(repo, num)
+                self._reply_command(
+                    repo.name,
+                    num,
+                    pr_num,
+                    source,
+                    f"{SLASH_HANDLED_MARKER} `/cancel` applied {tag}. Removed factory labels, worktree, and archived threads.",
+                )
+                self.telemetry.record("slash_command", repo=repo.name, issue=num, command=cmd)
+                actions.append(f"cmd-cancel {repo.name}#{num}")
+                continue
+
+            # Commands below wake a worker; respect global max_workers if not already in-progress.
+            already_in_progress = self.labels["in_progress"] in labels
+            if not already_in_progress and in_progress_count >= self.config.max_workers:
+                continue
+
+            start_branch = (
+                str(pr.get("baseRefName") or repo.base_branch)
+                if pr
+                else (self._resolve_start_for_existing(repo, issue) or repo.base_branch)
+            )
+
+            if cmd == "rebase":
+                if pr_num is None:
+                    self._reply_command(repo.name, num, None, source, f"{SLASH_HANDLED_MARKER} `/rebase` ignored {tag}: no open PR for this issue.")
+                    continue
+                self.gh.edit_issue_labels(
+                    repo.name,
+                    num,
+                    add=[self.labels["in_progress"]],
+                    remove=[self.labels["pr_open"], self.labels["blocked"]],
+                )
+                msg = (
+                    f"Follow the Conflict & CI-Heal Mode section of {self.factory_dir}/prompts/worker.md.\n"
+                    f"REPO={repo.name} ISSUE={num} PR={pr_num} START={start_branch} FACTORY={self.factory_dir}\n"
+                    f"Reason: Author requested `/rebase` onto `origin/{start_branch}`."
+                    + (f" Extra note: {arg}" if arg else "")
+                )
+                ref = self._wake_worker(repo, num, start_branch, msg, self._model_for_issue(issue))
+                if not already_in_progress:
+                    in_progress_count += 1
+                self._reply_command(repo.name, num, pr_num, source, f"{SLASH_HANDLED_MARKER} `/rebase` started {tag} on `origin/{start_branch}`.")
+                self.telemetry.record("slash_command", repo=repo.name, issue=num, pr=pr_num, command=cmd)
+                actions.append(f"cmd-rebase {repo.name}#{num} -> {ref}")
+
+            elif cmd == "escalate":
+                self.gh.edit_issue_labels(
+                    repo.name,
+                    num,
+                    add=[self.labels["in_progress"], self.labels["complex"]],
+                    remove=[self.labels["pr_open"], self.labels["blocked"], self.labels["queue"]],
+                )
+                msg = (
+                    f"Follow {self.factory_dir}/prompts/worker.md.\n"
+                    f"REPO={repo.name} ISSUE={num} START={start_branch} FACTORY={self.factory_dir}\n"
+                    f"Escalated to `{self.config.worker_complex_model.model}` via `/escalate`. "
+                    f"Pull latest `origin/{branch_for_issue(num)}` if it exists and complete the task cleanly."
+                    + (f" Extra guidance: {arg}" if arg else "")
+                )
+                ref = self._wake_worker(
+                    repo, num, start_branch, msg, self.config.worker_complex_model, force_fresh_if_model_differs=True
+                )
+                if not already_in_progress:
+                    in_progress_count += 1
+                self._reply_command(
+                    repo.name,
+                    num,
+                    pr_num,
+                    source,
+                    f"{SLASH_HANDLED_MARKER} `/escalate` started {tag} using `{self.config.worker_complex_model.model}`.",
+                )
+                self.telemetry.record(
+                    "escalated",
+                    repo=repo.name,
+                    issue=num,
+                    model=self.config.worker_complex_model.model,
+                    reason="slash_command",
+                )
+                actions.append(f"cmd-escalate {repo.name}#{num} -> {ref}")
+
+            elif cmd == "retry":
+                model = self.config.worker_complex_model if self.labels["blocked"] in labels else self._model_for_issue(issue)
+                self.gh.edit_issue_labels(
+                    repo.name,
+                    num,
+                    add=[self.labels["in_progress"]],
+                    remove=[self.labels["pr_open"], self.labels["blocked"], self.labels["queue"]],
+                )
+                msg = (
+                    f"Follow {self.factory_dir}/prompts/worker.md.\n"
+                    f"REPO={repo.name} ISSUE={num} START={start_branch} FACTORY={self.factory_dir}\n"
+                    f"Retrying per author `/retry` command. Check latest comments, branch state, and CI."
+                    + (f" Note: {arg}" if arg else "")
+                )
+                ref = self._wake_worker(repo, num, start_branch, msg, model, force_fresh_if_model_differs=True)
+                if not already_in_progress:
+                    in_progress_count += 1
+                self._reply_command(repo.name, num, pr_num, source, f"{SLASH_HANDLED_MARKER} `/retry` started {tag} using `{model.model}`.")
+                self.telemetry.record("slash_command", repo=repo.name, issue=num, command=cmd)
+                actions.append(f"cmd-retry {repo.name}#{num} -> {ref}")
+
+            elif cmd == "split":
+                self.gh.edit_issue_labels(
+                    repo.name,
+                    num,
+                    add=[self.labels["in_progress"]],
+                    remove=[self.labels["pr_open"], self.labels["blocked"], self.labels["queue"]],
+                )
+                msg = (
+                    f"Follow the Split Mode section of {self.factory_dir}/prompts/worker.md.\n"
+                    f"REPO={repo.name} ISSUE={num} START={start_branch} FACTORY={self.factory_dir}\n"
+                    f"Author requested `/split`: break this issue into small, focused `blocked_by`-linked sub-issues."
+                    + (f" Guidance: {arg}" if arg else "")
+                )
+                ref = self._wake_worker(repo, num, start_branch, msg, self._model_for_issue(issue))
+                if not already_in_progress:
+                    in_progress_count += 1
+                self._reply_command(repo.name, num, pr_num, source, f"{SLASH_HANDLED_MARKER} `/split` started {tag}.")
+                self.telemetry.record("slash_command", repo=repo.name, issue=num, command=cmd)
+                actions.append(f"cmd-split {repo.name}#{num} -> {ref}")
+
+        return actions, in_progress_count
+
+    def _find_unhandled_slash_command(
+        self,
+        repo_name: str,
+        issue_num: int,
+        pr_num: int | None,
+        trusted: set[str],
+    ) -> tuple[str, str, str, int] | None:
+        sources: list[tuple[str, list[dict[str, Any]]]] = [
+            ("issue", self.gh.list_issue_comments(repo_name, issue_num))
+        ]
+        if pr_num is not None:
+            sources.append(("pr", self.gh.list_pr_issue_comments(repo_name, pr_num)))
+
+        for source, comments in sources:
+            ordered = sorted(comments, key=lambda c: int(c.get("id", 0)))
+            bot_bodies = [str(c.get("body") or "") for c in ordered if is_bot_comment(c.get("body"))]
+            for c in reversed(ordered):
+                author = ((c.get("user") or {}).get("login")) or ""
+                if author not in trusted:
+                    continue
+                parsed = parse_slash_command(c.get("body"))
+                if parsed is None:
+                    continue
+                cid = int(c.get("id", 0))
+                marker = f"[cmd:{source}:{cid}]"
+                if any(marker in b for b in bot_bodies):
+                    continue
+                return parsed[0], parsed[1], source, cid
+        return None
+
+    def _reply_command(
+        self, repo_name: str, issue_num: int, pr_num: int | None, source: str, body: str
+    ) -> None:
+        if source == "pr" and pr_num is not None:
+            self.gh.comment_pr(repo_name, pr_num, body)
+        else:
+            self.gh.comment_issue(repo_name, issue_num, body)
+
+    # ------------------------------------------------------------------
+    # 1. Self-Healing State Reconciliation (0 LLM tokens to detect)
+    # ------------------------------------------------------------------
+    def _reconcile_states(
+        self, repo: RepoConfig, owner: str, in_progress_count: int
+    ) -> tuple[list[str], int]:
+        actions: list[str] = []
+
+        # 1a. Reconcile desynced or crashed factory:in-progress issues.
+        in_prog = self.gh.list_issues(repo.name, self.labels["in_progress"], state="open")
+        for issue in sorted(in_prog, key=lambda i: int(i["number"])):
+            num = int(issue["number"])
+            status = self._get_worker_status(repo, worker_title(repo.name, num))
+            if status is None:
+                continue
+
+            open_prs = self.gh.list_prs(repo.name, state="open", head=branch_for_issue(num))
+            if open_prs:
+                pr = self.gh.get_pr(repo.name, int(open_prs[0]["number"]))
+                pr_num = int(pr["number"])
+                ci_state = _check_rollup_status(pr)
+                if status.state in {"settled", "idle"} and ci_state in {"success", "none"}:
+                    self.gh.edit_issue_labels(
+                        repo.name,
+                        num,
+                        add=[self.labels["pr_open"]],
+                        remove=[self.labels["in_progress"]],
+                    )
+                    self.gh.comment_issue(
+                        repo.name,
+                        num,
+                        f"{BOT_PREFIX} Reconciled label to `{self.labels['pr_open']}` (worker settled with open PR #{pr_num}).",
+                    )
+                    self.telemetry.record("auto_healed", repo=repo.name, issue=num, pr=pr_num, kind="label_desync")
+                    self.telemetry.record("pr_opened", repo=repo.name, issue=num, pr=pr_num)
+                    self.notifier.send(
+                        "pr_ready",
+                        title=f"PR Ready: {repo.name}#{pr_num}",
+                        message=f"Issue #{num} is ready for review/LGTM (label auto-reconciled).",
+                        url=str(pr.get("url") or ""),
+                        repo=repo.name,
+                        issue=num,
+                        pr=pr_num,
+                    )
+                    in_progress_count = max(0, in_progress_count - 1)
+                    actions.append(f"reconciled-pr-open {repo.name}#{num} (PR #{pr_num})")
+                continue
+
+            # No open PR yet — detect crashed or silently stalled workers early.
+            is_dead = status.state == "failed"
+            if not is_dead and status.state in {"idle", "settled"} and status.updated_at:
+                try:
+                    updated_dt = parse_iso(status.updated_at)
+                    if (self.now_fn() - updated_dt) >= timedelta(minutes=self.config.crash_timeout_minutes):
+                        is_dead = True
+                except ValueError:
+                    pass
+            if not is_dead:
+                continue
+
+            comments = self.gh.list_issue_comments(repo.name, num)
+            prior_retries = sum(
+                1 for c in comments if str(c.get("body") or "").lstrip().startswith(CRASH_RETRY_MARKER)
+            )
+            if prior_retries == 0:
+                start_branch = self._resolve_start_for_existing(repo, issue) or repo.base_branch
+                self.driver.archive_issue_threads(repo, num)
+                self.gh.edit_issue_labels(repo.name, num, add=[self.labels["complex"]])
+                self.gh.comment_issue(
+                    repo.name,
+                    num,
+                    f"{CRASH_RETRY_MARKER}: worker stopped without opening a PR; retrying on `{self.config.worker_complex_model.model}`.",
+                )
+                msg = (
+                    f"Follow {self.factory_dir}/prompts/worker.md.\n"
+                    f"REPO={repo.name} ISSUE={num} START={start_branch} FACTORY={self.factory_dir}\n"
+                    f"Previous worker stopped unexpectedly without opening a PR. Inspect any existing commits on "
+                    f"`origin/{branch_for_issue(num)}` and finish cleanly."
+                )
+                ref = self._wake_worker(
+                    repo,
+                    num,
+                    start_branch,
+                    msg,
+                    self.config.worker_complex_model,
+                    force_fresh_if_model_differs=True,
+                )
+                self.telemetry.record("auto_healed", repo=repo.name, issue=num, kind="crash_retry")
+                self.telemetry.record(
+                    "escalated",
+                    repo=repo.name,
+                    issue=num,
+                    model=self.config.worker_complex_model.model,
+                    reason="crash_retry",
+                )
+                actions.append(f"crash-retried {repo.name}#{num} -> {ref}")
+            else:
+                self.gh.comment_issue(
+                    repo.name,
+                    num,
+                    f"{BOT_PREFIX} Worker stopped repeatedly without opening a PR. Reply here to resume or comment `/cancel`.",
+                )
+                self.gh.edit_issue_labels(
+                    repo.name,
+                    num,
+                    add=[self.labels["blocked"]],
+                    remove=[self.labels["in_progress"]],
+                )
+                self.telemetry.record("issue_blocked", repo=repo.name, issue=num, reason="crash_limit")
+                self.notifier.send(
+                    "escalated",
+                    title=f"Worker Blocked: {repo.name}#{num}",
+                    message="Worker stopped repeatedly without opening a PR.",
+                    url=str(issue.get("url") or ""),
+                    repo=repo.name,
+                    issue=num,
+                )
+                in_progress_count = max(0, in_progress_count - 1)
+                actions.append(f"crash-blocked {repo.name}#{num}")
+
+        # 1b. Auto-heal conflicting or late-CI-failed factory:pr-open PRs.
+        if self.config.max_auto_heals > 0:
+            pr_open_issues = self.gh.list_issues(repo.name, self.labels["pr_open"], state="open")
+            for issue in sorted(pr_open_issues, key=lambda i: int(i["number"])):
+                if in_progress_count >= self.config.max_workers:
+                    break
+                num = int(issue["number"])
+                open_prs = self.gh.list_prs(repo.name, state="open", head=branch_for_issue(num))
+                if not open_prs:
+                    continue
+                pr = self.gh.get_pr(repo.name, int(open_prs[0]["number"]))
+                pr_num = int(pr["number"])
+                pr_base = str(pr.get("baseRefName") or repo.base_branch)
+
+                # Don't auto-heal stacked child PRs until parent merges & retargets them.
+                if pr_base.startswith("factory/issue-"):
+                    continue
+
+                mergeable = str(pr.get("mergeable") or "UNKNOWN").upper()
+                ci_state = _check_rollup_status(pr)
+                heal_kind = ""
+                if mergeable == "CONFLICTING":
+                    heal_kind = "conflict"
+                elif ci_state == "failure":
+                    heal_kind = "ci_failure"
+                else:
+                    continue
+
+                pr_comments = self.gh.list_pr_issue_comments(repo.name, pr_num)
+                prior_heals = sum(
+                    1 for c in pr_comments if str(c.get("body") or "").lstrip().startswith(AUTO_HEAL_MARKER)
+                )
+                if prior_heals >= self.config.max_auto_heals:
+                    continue
+
+                attempt = prior_heals + 1
+                escalate = attempt >= 2
+                model = self.config.worker_complex_model if escalate else self._model_for_issue(issue)
+                reason_text = (
+                    f"merge conflicts against `{pr_base}`"
+                    if heal_kind == "conflict"
+                    else "failing CI checks"
+                )
+                self.gh.comment_pr(
+                    repo.name,
+                    pr_num,
+                    f"{AUTO_HEAL_MARKER} ({attempt}/{self.config.max_auto_heals}): detected {reason_text}; "
+                    f"waking worker (`{model.model}`) to fix.",
+                )
+                self.gh.edit_issue_labels(
+                    repo.name,
+                    num,
+                    add=[self.labels["in_progress"]] + ([self.labels["complex"]] if escalate else []),
+                    remove=[self.labels["pr_open"]],
+                )
+                msg = (
+                    f"Follow the Conflict & CI-Heal Mode section of {self.factory_dir}/prompts/worker.md.\n"
+                    f"REPO={repo.name} ISSUE={num} PR={pr_num} START={pr_base} FACTORY={self.factory_dir}\n"
+                    f"Auto-heal attempt {attempt}/{self.config.max_auto_heals}: {reason_text}."
+                )
+                ref = self._wake_worker(
+                    repo, num, pr_base, msg, model, force_fresh_if_model_differs=escalate
+                )
+                in_progress_count += 1
+                self.telemetry.record(
+                    "auto_healed",
+                    repo=repo.name,
+                    issue=num,
+                    pr=pr_num,
+                    kind=heal_kind,
+                    attempt=attempt,
+                    escalated=escalate,
+                )
+                if escalate:
+                    self.telemetry.record(
+                        "escalated",
+                        repo=repo.name,
+                        issue=num,
+                        pr=pr_num,
+                        model=model.model,
+                        reason=heal_kind,
+                    )
+                actions.append(f"auto-heal-{heal_kind} {repo.name}#{num} (PR #{pr_num}, {attempt}/{self.config.max_auto_heals}) -> {ref}")
+
+        return actions, in_progress_count
+
+    # ------------------------------------------------------------------
+    # 2. Merge approved PRs (trusted LGTM + sticky LGTM + opt-in auto-merge)
     # ------------------------------------------------------------------
     def _merge_approved_prs(self, repo: RepoConfig, owner: str) -> list[str]:
         actions: list[str] = []
+        trusted = self._trusted_authors(repo, owner)
         pr_open_issues = self.gh.list_issues(repo.name, self.labels["pr_open"], state="open")
         for issue in pr_open_issues:
             num = int(issue["number"])
+            issue_labels = _label_names(issue)
             branch = branch_for_issue(num)
             prs = self.gh.list_prs(repo.name, state="open", head=branch)
             if not prs:
@@ -223,15 +700,26 @@ class Dispatcher:
             if not sha or latest_commit_dt is None:
                 continue
 
-            approval = self._find_unanswered_lgtm(repo.name, pr_num, owner, latest_commit_dt)
-            if approval is None:
+            approval = self._find_unanswered_lgtm(repo.name, pr_num, trusted, latest_commit_dt)
+            wants_auto_merge = (
+                approval is None
+                and repo.allow_auto_merge
+                and self.labels.get("auto_merge", "factory:auto-merge") in issue_labels
+            )
+            if approval is None and not wants_auto_merge:
                 continue
 
             # Chain link waiting for parent PR below it to merge.
             if str(pr.get("baseRefName") or "").startswith("factory/issue-"):
                 continue
 
-            # Repo explicitly disables auto-merge on LGTM.
+            if wants_auto_merge:
+                act = self._try_auto_merge(repo, num, pr, sha)
+                if act:
+                    actions.append(act)
+                continue
+
+            # Manual LGTM merge path.
             if not repo.auto_merge_on_lgtm:
                 self.gh.comment_pr(
                     repo.name,
@@ -241,7 +729,6 @@ class Dispatcher:
                 actions.append(f"merge-blocked-policy {repo.name}#{pr_num}")
                 continue
 
-            # Protected path check.
             pr_files = [str(f.get("path") or "") for f in (pr.get("files") or [])]
             blocked_rules = self._matching_protected_paths(repo, pr_files)
             if blocked_rules:
@@ -256,7 +743,6 @@ class Dispatcher:
                 actions.append(f"merge-blocked-paths {repo.name}#{pr_num}")
                 continue
 
-            # Branch protection / required human approval check.
             if repo.require_human_approval and str(pr.get("reviewDecision") or "") != "APPROVED":
                 self.gh.comment_pr(
                     repo.name,
@@ -299,25 +785,109 @@ class Dispatcher:
                 continue
 
             self.gh.merge_pr(repo.name, pr_num, repo.merge_method, sha)
-            self.gh.comment_pr(repo.name, pr_num, f"{BOT_PREFIX} Merged on your LGTM.")
+            note = (
+                f"{BOT_PREFIX} Merged on your sticky LGTM after clean auto-rebase."
+                if approval.get("sticky")
+                else f"{BOT_PREFIX} Merged on your LGTM."
+            )
+            self.gh.comment_pr(repo.name, pr_num, note)
             self.telemetry.record(
                 "pr_merged",
                 repo=repo.name,
                 issue=num,
                 pr=pr_num,
                 merge_method=repo.merge_method,
+                auto_merged=False,
             )
             actions.append(f"merged {repo.name}#{pr_num} (issue #{num})")
 
         return actions
 
+    def _try_auto_merge(self, repo: RepoConfig, issue_num: int, pr: dict[str, Any], sha: str) -> str | None:
+        pr_num = int(pr["number"])
+        mergeable = str(pr.get("mergeable") or "UNKNOWN").upper()
+        ci_state = _check_rollup_status(pr)
+
+        # Wait quietly while CI or mergeability is still computing.
+        if ci_state == "pending" or mergeable == "UNKNOWN":
+            return None
+
+        block_reason = ""
+        if not repo.auto_merge_on_lgtm:
+            block_reason = "auto_merge_on_lgtm is disabled for this repo"
+        elif repo.require_human_approval and str(pr.get("reviewDecision") or "") != "APPROVED":
+            block_reason = "repo requires an approved GitHub review"
+        elif ci_state == "failure":
+            block_reason = "CI checks failed"
+        elif mergeable == "CONFLICTING":
+            block_reason = "PR has merge conflicts"
+        else:
+            pr_files = [str(f.get("path") or "") for f in (pr.get("files") or [])]
+            blocked_rules = self._matching_protected_paths(repo, pr_files)
+            if blocked_rules:
+                details = ", ".join(f"`{r.path_prefix}`" for r in blocked_rules)
+                block_reason = f"touches protected paths ({details})"
+            elif _pr_body_has_high_risk(str(pr.get("body") or "")):
+                block_reason = "PR preflight risk scorecard is HIGH"
+            elif self.config.review.enabled and not self._has_clean_review(repo.name, issue_num, str(pr.get("body") or "")):
+                block_reason = "clean independent review verdict not confirmed"
+
+        if block_reason:
+            existing = self.gh.list_pr_issue_comments(repo.name, pr_num)
+            if not any(str(c.get("body") or "").lstrip().startswith(AUTO_MERGE_BLOCKED_MARKER) for c in existing):
+                self.gh.comment_pr(
+                    repo.name,
+                    pr_num,
+                    f"{AUTO_MERGE_BLOCKED_MARKER} {block_reason}. Comment `LGTM` to merge manually.",
+                )
+                return f"auto-merge-paused {repo.name}#{pr_num} ({block_reason})"
+            return None
+
+        self.gh.merge_pr(repo.name, pr_num, repo.merge_method, sha)
+        self.gh.comment_pr(
+            repo.name,
+            pr_num,
+            f"{BOT_PREFIX} Auto-merged (`{self.labels['auto_merge']}`: all safety gates passed).",
+        )
+        self.telemetry.record(
+            "pr_merged",
+            repo=repo.name,
+            issue=issue_num,
+            pr=pr_num,
+            merge_method=repo.merge_method,
+            auto_merged=True,
+        )
+        self.notifier.send(
+            "auto_merged",
+            title=f"Auto-Merged: {repo.name}#{pr_num}",
+            message=f"Issue #{issue_num} passed all gates and was squash-merged.",
+            url=str(pr.get("url") or ""),
+            repo=repo.name,
+            issue=issue_num,
+            pr=pr_num,
+        )
+        return f"auto-merged {repo.name}#{pr_num} (issue #{issue_num})"
+
+    def _has_clean_review(self, repo_name: str, issue_num: int, pr_body: str) -> bool:
+        if _pr_body_confirms_clean_review(pr_body):
+            return True
+        for ev in reversed(self.telemetry.read_events()):
+            if (
+                ev.get("event") == "reviewer_verdict"
+                and ev.get("repo") == repo_name
+                and ev.get("issue") == issue_num
+            ):
+                return str(ev.get("verdict") or "").lower() == "clean"
+        return False
+
     def _find_unanswered_lgtm(
         self,
         repo_name: str,
         pr_num: int,
-        owner: str,
+        trusted: set[str] | str,
         latest_commit_dt: datetime,
     ) -> dict[str, Any] | None:
+        allowed = {trusted} if isinstance(trusted, str) else trusted
         issue_comments = self.gh.list_pr_issue_comments(repo_name, pr_num)
         reviews = self.gh.list_pr_reviews(repo_name, pr_num)
 
@@ -351,17 +921,33 @@ class Dispatcher:
 
         latest_lgtm: dict[str, Any] | None = None
         for ev in events:
-            if (
-                ev["author"] == owner
-                and is_lgtm(ev["body"])
-                and ev["created_at"] >= latest_commit_dt
-            ):
-                latest_lgtm = ev
+            if ev["author"] in allowed and is_lgtm(ev["body"]):
+                if ev["created_at"] >= latest_commit_dt:
+                    latest_lgtm = dict(ev, sticky=False)
+                else:
+                    # Sticky LGTM: valid if only an auto-heal rebase happened after LGTM
+                    # and no non-LGTM human feedback arrived since.
+                    later = [
+                        x for x in events if (x["created_at"], x["id"]) > (ev["created_at"], ev["id"])
+                    ]
+                    had_auto_rebase = any(
+                        str(x["body"]).lstrip().startswith(AUTO_HEAL_MARKER)
+                        and "conflict" in str(x["body"]).lower()
+                        for x in later
+                    )
+                    had_human_feedback = any(
+                        x["author"] in allowed
+                        and not is_bot_comment(x["body"])
+                        and not is_lgtm(x["body"])
+                        for x in later
+                    )
+                    if had_auto_rebase and not had_human_feedback:
+                        latest_lgtm = dict(ev, sticky=True)
 
         if latest_lgtm is None:
             return None
 
-        # Check if dispatcher already responded after that LGTM.
+        # Check if dispatcher already responded with a merge refusal after that LGTM.
         for ev in events:
             if (ev["created_at"], ev["id"]) <= (latest_lgtm["created_at"], latest_lgtm["id"]):
                 continue
@@ -383,20 +969,22 @@ class Dispatcher:
         return matched
 
     # ------------------------------------------------------------------
-    # 2. Clean up merged/closed PRs & retarget/rebase stacked chains
+    # 3. Clean up merged/closed PRs across ALL factory labels + post-merge hooks
     # ------------------------------------------------------------------
     def _cleanup_finished_prs(
         self, repo: RepoConfig, in_progress_count: int
     ) -> tuple[list[str], int]:
         actions: list[str] = []
-        pr_open_issues = self.gh.list_issues(repo.name, self.labels["pr_open"], state="all")
-        for issue in pr_open_issues:
-            num = int(issue["number"])
+        seen_issues: dict[int, dict[str, Any]] = {}
+        for key in ("pr_open", "in_progress", "blocked"):
+            for issue in self.gh.list_issues(repo.name, self.labels[key], state="all"):
+                seen_issues.setdefault(int(issue["number"]), issue)
+
+        for num, issue in sorted(seen_issues.items()):
             branch = branch_for_issue(num)
             all_prs = self.gh.list_prs(repo.name, state="all", head=branch)
             if not all_prs:
                 continue
-            # If any PR on this branch is still open, don't clean up yet.
             if any(str(p.get("state") or "").upper() == "OPEN" for p in all_prs):
                 continue
 
@@ -405,8 +993,10 @@ class Dispatcher:
             pr_state = str(pr.get("state") or "").upper()
             pr_base = str(pr.get("baseRefName") or repo.base_branch)
             was_merged = pr_state == "MERGED" or bool(pr.get("mergedAt"))
+            issue_labels = _label_names(issue)
+            if self.labels["in_progress"] in issue_labels:
+                in_progress_count = max(0, in_progress_count - 1)
 
-            # Retarget stacked child PRs if merged.
             child_prs = self.gh.list_prs(repo.name, state="open", base=branch)
             still_referenced = False
             if was_merged:
@@ -417,8 +1007,6 @@ class Dispatcher:
                     actions.append(
                         f"retargeted {repo.name}#{child_pr_num} base {branch} -> {pr_base}"
                     )
-                    # If parent was squash/rebase-merged, stacked child branches usually need
-                    # `git rebase --onto origin/<pr_base> origin/<branch>` to avoid duplicate commits/conflicts.
                     child_issue = _issue_num_from_branch(child_head)
                     if (
                         child_issue is not None
@@ -441,7 +1029,14 @@ class Dispatcher:
                 self.gh.delete_remote_branch(repo.name, branch)
 
             self._remove_local_worktree(repo, num, branch)
-            self.gh.edit_issue_labels(repo.name, num, remove=[self.labels["pr_open"]])
+
+            removable = [
+                lbl
+                for key in ("pr_open", "in_progress", "blocked", "auto_merge", "urgent")
+                if (lbl := self.labels.get(key)) and lbl in issue_labels
+            ]
+            if removable:
+                self.gh.edit_issue_labels(repo.name, num, remove=removable)
 
             if was_merged and str(issue.get("state") or "").upper() == "OPEN":
                 self.gh.close_issue(
@@ -450,6 +1045,9 @@ class Dispatcher:
                     f"{BOT_PREFIX} Merged in #{pr_num} into `{pr_base}`.",
                 )
 
+            if was_merged and repo.post_merge_hooks:
+                actions.extend(self._run_post_merge_hooks(repo, num, pr))
+
             archived = self.driver.archive_issue_threads(repo, num)
             if archived:
                 actions.append(f"archived-threads {repo.name}#{num} ({len(archived)})")
@@ -457,6 +1055,57 @@ class Dispatcher:
             actions.append(f"cleaned {repo.name}#{num} (PR #{pr_num} {pr_state.lower()})")
 
         return actions, in_progress_count
+
+    def _run_post_merge_hooks(
+        self, repo: RepoConfig, issue_num: int, pr: dict[str, Any]
+    ) -> list[str]:
+        actions: list[str] = []
+        pr_num = int(pr["number"])
+        pr_base = str(pr.get("baseRefName") or repo.base_branch)
+        merge_commit = pr.get("mergeCommit") or {}
+        sha = str(merge_commit.get("oid") or "") if isinstance(merge_commit, dict) else ""
+        ctx = {
+            "repo": repo.name,
+            "short_repo": repo.short_name,
+            "issue": str(issue_num),
+            "pr": str(pr_num),
+            "pr_title": str(pr.get("title") or f"PR #{pr_num}"),
+            "pr_url": str(pr.get("url") or f"https://github.com/{repo.name}/pull/{pr_num}"),
+            "base": pr_base,
+            "sha": sha or pr_base,
+            "short_sha": (sha[:10] if sha else pr_base),
+        }
+
+        for hook in repo.post_merge_hooks:
+            if hook.kind == "issue" and hook.target_repo:
+                title = _safe_format(hook.title, ctx)
+                body = _safe_format(hook.body, ctx)
+                # Dedupe against open issues with the same exact title in target_repo.
+                existing_titles: set[str] = set()
+                for lbl in hook.labels[:1]:
+                    for iss in self.gh.list_issues(hook.target_repo, lbl, state="open"):
+                        existing_titles.add(str(iss.get("title") or "").strip())
+                if title.strip() in existing_titles:
+                    actions.append(f"post-merge-skip-dup {hook.target_repo} ({title})")
+                    continue
+                url = self.gh.create_issue(hook.target_repo, title=title, body=body, labels=hook.labels)
+                actions.append(f"post-merge-issue {hook.target_repo} -> {url}")
+            elif hook.kind == "command" and hook.command:
+                cmd = _safe_format(hook.command, ctx)
+                env = dict(os.environ)
+                env.update(
+                    {
+                        "FACTORY_REPO": repo.name,
+                        "FACTORY_ISSUE": str(issue_num),
+                        "FACTORY_PR": str(pr_num),
+                        "FACTORY_SHA": sha,
+                        "FACTORY_BASE": pr_base,
+                    }
+                )
+                cwd = str(repo.local_clone) if (repo.local_clone and repo.local_clone.exists()) else None
+                res = subprocess.run(cmd, shell=True, cwd=cwd, env=env, capture_output=True, text=True, check=False)
+                actions.append(f"post-merge-cmd rc={res.returncode} ({cmd[:60]})")
+        return actions
 
     def _wake_child_for_rebase(
         self,
@@ -489,7 +1138,6 @@ class Dispatcher:
     def _remove_local_worktree(self, repo: RepoConfig, issue_num: int, branch: str) -> None:
         if not repo.local_clone or not repo.local_clone.exists():
             return
-        # Check git worktree list for any worktree on this branch.
         res = subprocess.run(
             ["git", "-C", str(repo.local_clone), "worktree", "list", "--porcelain"],
             capture_output=True,
@@ -519,7 +1167,7 @@ class Dispatcher:
             )
 
     # ------------------------------------------------------------------
-    # 3. Sweep stuck workers
+    # 4. Sweep stuck workers
     # ------------------------------------------------------------------
     def _sweep_stuck_workers(
         self, repo: RepoConfig, in_progress_count: int
@@ -538,7 +1186,7 @@ class Dispatcher:
             self.gh.comment_issue(
                 repo.name,
                 num,
-                f"{BOT_PREFIX} Worker timed out after {hours} hours. Reply on this issue to resume.",
+                f"{BOT_PREFIX} Worker timed out after {hours} hours. Reply on this issue to resume (or comment `/escalate`).",
             )
             self.gh.edit_issue_labels(
                 repo.name,
@@ -547,6 +1195,15 @@ class Dispatcher:
                 remove=[self.labels["in_progress"]],
             )
             self.telemetry.record("worker_timed_out", repo=repo.name, issue=num)
+            self.telemetry.record("issue_blocked", repo=repo.name, issue=num, reason="timeout")
+            self.notifier.send(
+                "blocked",
+                title=f"Worker Timed Out: {repo.name}#{num}",
+                message=f"Timed out after {hours}h. Reply on the issue or comment /escalate.",
+                url=str(issue.get("url") or ""),
+                repo=repo.name,
+                issue=num,
+            )
             in_progress_count = max(0, in_progress_count - 1)
             actions.append(f"timed-out {repo.name}#{num}")
 
@@ -570,7 +1227,7 @@ class Dispatcher:
         return latest
 
     # ------------------------------------------------------------------
-    # 4. Unblock answered issues
+    # 5. Unblock answered issues
     # ------------------------------------------------------------------
     @staticmethod
     def _trusted_authors(repo: RepoConfig, owner: str) -> set[str]:
@@ -638,7 +1295,8 @@ class Dispatcher:
                 last_bot_idx = idx
         for c in ordered[last_bot_idx + 1 :]:
             author = ((c.get("user") or {}).get("login")) or ""
-            if author in allowed and not is_bot_comment(c.get("body")):
+            body = c.get("body") or ""
+            if author in allowed and not is_bot_comment(body) and parse_slash_command(body) is None:
                 return True
         return False
 
@@ -650,12 +1308,13 @@ class Dispatcher:
         return self._resolve_start_branch(repo, issue, notify_missing=False)
 
     # ------------------------------------------------------------------
-    # 5. Route PR review feedback
+    # 6. Route PR review feedback (respects allowed_authors!)
     # ------------------------------------------------------------------
     def _route_review_feedback(
         self, repo: RepoConfig, owner: str, in_progress_count: int
     ) -> tuple[list[str], int]:
         actions: list[str] = []
+        trusted = self._trusted_authors(repo, owner)
         pr_open_issues = self.gh.list_issues(repo.name, self.labels["pr_open"], state="open")
         for issue in sorted(pr_open_issues, key=lambda i: int(i["number"])):
             if in_progress_count >= self.config.max_workers:
@@ -668,7 +1327,7 @@ class Dispatcher:
             pr_num = int(pr["number"])
             pr_base = str(pr.get("baseRefName") or repo.base_branch)
 
-            unhandled = self._find_unhandled_review_feedback(repo.name, pr_num, owner)
+            unhandled = self._find_unhandled_review_feedback(repo.name, pr_num, trusted)
             if not unhandled:
                 continue
 
@@ -708,11 +1367,11 @@ class Dispatcher:
         return actions, in_progress_count
 
     def _find_unhandled_review_feedback(
-        self, repo_name: str, pr_num: int, owner: str
+        self, repo_name: str, pr_num: int, trusted: set[str] | str
     ) -> list[str]:
+        allowed = {trusted} if isinstance(trusted, str) else trusted
         unhandled: list[str] = []
 
-        # 1. Inline review comments grouped by thread root id
         inline = sorted(
             self.gh.list_pr_review_comments(repo_name, pr_num),
             key=lambda c: int(c.get("id", 0)),
@@ -730,11 +1389,15 @@ class Dispatcher:
             for c in thread_comments[last_bot_idx + 1 :]:
                 author = ((c.get("user") or {}).get("login")) or ""
                 body = c.get("body") or ""
-                if author == owner and not is_bot_comment(body) and not is_lgtm(body):
+                if (
+                    author in allowed
+                    and not is_bot_comment(body)
+                    and not is_lgtm(body)
+                    and parse_slash_command(body) is None
+                ):
                     url = c.get("html_url") or f"inline:{c.get('id')}"
                     unhandled.append(str(url))
 
-        # 2. Review summaries and general PR comments
         general = sorted(
             self.gh.list_pr_issue_comments(repo_name, pr_num),
             key=lambda c: int(c.get("id", 0)),
@@ -761,7 +1424,14 @@ class Dispatcher:
             author = ((r.get("user") or {}).get("login")) or ""
             body = (r.get("body") or "").strip()
             submitted = r.get("submitted_at")
-            if not body or author != owner or is_bot_comment(body) or is_lgtm(body) or not submitted:
+            if (
+                not body
+                or author not in allowed
+                or is_bot_comment(body)
+                or is_lgtm(body)
+                or parse_slash_command(body) is not None
+                or not submitted
+            ):
                 continue
             url = str(r.get("html_url") or "")
             if not _is_linked_by_later_bot(url, parse_iso(submitted)):
@@ -771,7 +1441,14 @@ class Dispatcher:
             author = ((c.get("user") or {}).get("login")) or ""
             body = (c.get("body") or "").strip()
             created = c.get("created_at")
-            if not body or author != owner or is_bot_comment(body) or is_lgtm(body) or not created:
+            if (
+                not body
+                or author not in allowed
+                or is_bot_comment(body)
+                or is_lgtm(body)
+                or parse_slash_command(body) is not None
+                or not created
+            ):
                 continue
             url = str(c.get("html_url") or "")
             if not _is_linked_by_later_bot(url, parse_iso(created)):
@@ -780,75 +1457,106 @@ class Dispatcher:
         return unhandled
 
     # ------------------------------------------------------------------
-    # 6. Pick up new issues
+    # 7. Fair-Share Round-Robin + Urgent Priority Lane Pickup
     # ------------------------------------------------------------------
-    def _pickup_new_issues(
-        self, repo: RepoConfig, owner: str, in_progress_count: int
+    def _pickup_new_issues_fair_share(
+        self, owner: str, in_progress_count: int
     ) -> tuple[list[str], int]:
         actions: list[str] = []
-        trusted = self._trusted_authors(repo, owner)
-        author_filter = None if repo.allowed_authors else owner
-        candidates = self.gh.list_issues(
-            repo.name, self.labels["queue"], state="open", author=author_filter
-        )
-        for issue in sorted(candidates, key=lambda i: int(i["number"])):
+        if in_progress_count >= self.config.max_workers:
+            return actions, in_progress_count
+
+        urgent_label = self.labels.get("urgent", "factory:urgent")
+        urgent_buckets: list[list[tuple[RepoConfig, dict[str, Any]]]] = []
+        normal_buckets: list[list[tuple[RepoConfig, dict[str, Any]]]] = []
+
+        for repo in self.repos:
+            trusted = self._trusted_authors(repo, owner)
+            author_filter = None if repo.allowed_authors else owner
+            candidates = self.gh.list_issues(
+                repo.name, self.labels["queue"], state="open", author=author_filter
+            )
+            repo_urgent: list[tuple[RepoConfig, dict[str, Any]]] = []
+            repo_normal: list[tuple[RepoConfig, dict[str, Any]]] = []
+            for issue in sorted(candidates, key=lambda i: int(i["number"])):
+                issue_author = ((issue.get("author") or {}).get("login")) or ""
+                if repo.allowed_authors and issue_author not in trusted:
+                    continue
+                if urgent_label in _label_names(issue):
+                    repo_urgent.append((repo, issue))
+                else:
+                    repo_normal.append((repo, issue))
+            if repo_urgent:
+                urgent_buckets.append(repo_urgent)
+            if repo_normal:
+                normal_buckets.append(repo_normal)
+
+        ordered_queue = _interleave_round_robin(urgent_buckets) + _interleave_round_robin(normal_buckets)
+
+        for repo, issue in ordered_queue:
             if in_progress_count >= self.config.max_workers:
                 break
-            issue_author = ((issue.get("author") or {}).get("login")) or ""
-            if repo.allowed_authors and issue_author not in trusted:
-                continue
-            num = int(issue["number"])
+            claimed_actions, in_progress_count = self._claim_single_issue(repo, issue, in_progress_count)
+            actions.extend(claimed_actions)
 
-            # Skip parent issues (those with sub-issues).
-            api_issue = self.gh.get_issue_api(repo.name, num)
-            sub_total = int(((api_issue.get("sub_issues_summary") or {}).get("total")) or 0)
-            if sub_total > 0:
-                self.gh.comment_issue(
-                    repo.name,
-                    num,
-                    f"{BOT_PREFIX} Parent issues aren't worked. Label its sub-issues instead.",
-                )
-                self.gh.edit_issue_labels(repo.name, num, remove=[self.labels["queue"]])
-                actions.append(f"skipped-parent {repo.name}#{num}")
-                continue
+        return actions, in_progress_count
 
-            start_branch = self._resolve_start_branch(repo, issue, notify_missing=True)
-            if not start_branch:
-                continue
+    def _claim_single_issue(
+        self, repo: RepoConfig, issue: dict[str, Any], in_progress_count: int
+    ) -> tuple[list[str], int]:
+        actions: list[str] = []
+        num = int(issue["number"])
 
-            model = self._model_for_issue(issue)
+        api_issue = self.gh.get_issue_api(repo.name, num)
+        sub_total = int(((api_issue.get("sub_issues_summary") or {}).get("total")) or 0)
+        if sub_total > 0:
+            self.gh.comment_issue(
+                repo.name,
+                num,
+                f"{BOT_PREFIX} Parent issues aren't worked. Label its sub-issues instead.",
+            )
+            self.gh.edit_issue_labels(repo.name, num, remove=[self.labels["queue"]])
+            actions.append(f"skipped-parent {repo.name}#{num}")
+            return actions, in_progress_count
+
+        start_branch = self._resolve_start_branch(repo, issue, notify_missing=True)
+        if not start_branch:
+            return actions, in_progress_count
+
+        model = self._model_for_issue(issue)
+        self.gh.edit_issue_labels(
+            repo.name,
+            num,
+            add=[self.labels["in_progress"]],
+            remove=[self.labels["queue"], self.labels["blocked"]],
+        )
+        msg = (
+            f"Follow {self.factory_dir}/prompts/worker.md.\n"
+            f"REPO={repo.name} ISSUE={num} START={start_branch} FACTORY={self.factory_dir}"
+        )
+        try:
+            ref = self._wake_worker(repo, num, start_branch, msg, model)
+        except Exception:
             self.gh.edit_issue_labels(
                 repo.name,
                 num,
-                add=[self.labels["in_progress"]],
-                remove=[self.labels["queue"], self.labels["blocked"]],
+                add=[self.labels["queue"]],
+                remove=[self.labels["in_progress"]],
             )
-            msg = (
-                f"Follow {self.factory_dir}/prompts/worker.md.\n"
-                f"REPO={repo.name} ISSUE={num} START={start_branch} FACTORY={self.factory_dir}"
-            )
-            try:
-                ref = self._wake_worker(repo, num, start_branch, msg, model)
-            except Exception:
-                self.gh.edit_issue_labels(
-                    repo.name,
-                    num,
-                    add=[self.labels["queue"]],
-                    remove=[self.labels["in_progress"]],
-                )
-                raise
+            raise
 
-            in_progress_count += 1
-            self.telemetry.record(
-                "issue_claimed",
-                repo=repo.name,
-                issue=num,
-                start_branch=start_branch,
-                model=model.model,
-                provider=model.provider,
-            )
-            actions.append(f"claimed {repo.name}#{num} (base={start_branch}, model={model.model}) -> {ref}")
-
+        in_progress_count += 1
+        self.telemetry.record(
+            "issue_claimed",
+            repo=repo.name,
+            issue=num,
+            start_branch=start_branch,
+            model=model.model,
+            provider=model.provider,
+            urgent=self.labels.get("urgent", "factory:urgent") in _label_names(issue),
+            auto_merge=self.labels.get("auto_merge", "factory:auto-merge") in _label_names(issue),
+        )
+        actions.append(f"claimed {repo.name}#{num} (base={start_branch}, model={model.model}) -> {ref}")
         return actions, in_progress_count
 
     def _resolve_start_branch(
@@ -899,9 +1607,16 @@ class Dispatcher:
         start_branch: str,
         prompt: str,
         model: ModelConfig,
+        force_fresh_if_model_differs: bool = False,
     ) -> str:
         title = worker_title(repo.name, issue_num)
         existing = self.driver.find_worker(repo, title)
+        if existing:
+            if force_fresh_if_model_differs:
+                status = self._get_worker_status(repo, title)
+                if status and status.model and status.model != model.model:
+                    self.driver.archive_issue_threads(repo, issue_num)
+                    existing = None
         if existing:
             return self.driver.send_to_worker(repo, existing, prompt, model)
         return self.driver.launch_worker(
@@ -913,3 +1628,22 @@ class Dispatcher:
             prompt=prompt,
             model=model,
         )
+
+
+def _interleave_round_robin(
+    buckets: list[list[tuple[RepoConfig, dict[str, Any]]]]
+) -> list[tuple[RepoConfig, dict[str, Any]]]:
+    out: list[tuple[RepoConfig, dict[str, Any]]] = []
+    max_len = max((len(b) for b in buckets), default=0)
+    for idx in range(max_len):
+        for bucket in buckets:
+            if idx < len(bucket):
+                out.append(bucket[idx])
+    return out
+
+
+def _safe_format(template: str, ctx: dict[str, str]) -> str:
+    result = template
+    for key, val in ctx.items():
+        result = result.replace("{" + key + "}", val)
+    return result

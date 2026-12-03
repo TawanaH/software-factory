@@ -118,6 +118,57 @@ class TestPreflight(unittest.TestCase):
             self.assertEqual(report.warnings, [])
             self.assertNotIn("budget", report.render_markdown().lower())
 
+    def test_preflight_blocks_secrets_and_env_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._init_repo(root)
+            git(root, "checkout", "-b", "factory/issue-6")
+            (root / ".env").write_text("SECRET=123\n", encoding="utf-8")
+            (root / ".env.example").write_text("SECRET=placeholder\n", encoding="utf-8")
+            (root / "cfg.py").write_text('KEY = "AKIA' + '1234567890ABCDEF"\n', encoding="utf-8")
+            git(root, "add", ".")
+            git(root, "commit", "-m", "Add secrets")
+
+            report = run_preflight(root, "main", FactoryConfig(), run_commands=False)
+            self.assertFalse(report.ok)
+            self.assertEqual(report.risk.level, "HIGH")
+            secret_files = {s.file for s in report.secrets}
+            self.assertIn(".env", secret_files)
+            self.assertIn("cfg.py", secret_files)
+            self.assertNotIn(".env.example", secret_files)
+
+    def test_preflight_flags_test_skips_deleted_tests_and_protected_patterns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._init_repo(root)
+            (root / "tests").mkdir()
+            (root / "tests" / "test_old.py").write_text("def test_a(): assert True\n", encoding="utf-8")
+            (root / "tests" / "test_invariant.py").write_text("def test_inv(): assert True\n", encoding="utf-8")
+            git(root, "add", ".")
+            git(root, "commit", "-m", "Add tests")
+
+            git(root, "checkout", "-b", "factory/issue-7")
+            (root / "tests" / "test_old.py").unlink()
+            (root / "tests" / "test_invariant.py").write_text(
+                "import pytest\n@pytest.mark.skip\ndef test_inv(): assert True\n",
+                encoding="utf-8",
+            )
+            git(root, "add", "-A")
+            git(root, "commit", "-m", "Weaken tests")
+
+            repo = RepoConfig(
+                name="acme/demo",
+                file_path=root / "demo.md",
+                protected_test_patterns=["tests/*invariant*.py"],
+            )
+            report = run_preflight(root, "main", FactoryConfig(), repo=repo, run_commands=False)
+            self.assertFalse(report.ok)
+            self.assertEqual(report.deleted_test_files, ["tests/test_old.py"])
+            self.assertEqual(len(report.test_skips), 1)
+            self.assertEqual(report.protected_tests_touched, ["tests/test_invariant.py"])
+            self.assertEqual(report.risk.level, "HIGH")
+            self.assertIn("Risk:", report.render_markdown())
+
 
 if __name__ == "__main__":
     unittest.main()

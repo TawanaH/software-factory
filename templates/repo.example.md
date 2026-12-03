@@ -7,9 +7,12 @@ merge_method: squash
 branch_protection: false
 require_human_approval: false
 auto_merge_on_lgtm: true
+allow_auto_merge: true
 allowed_authors: []
 protected_paths:
   - infra/: @infra-team
+protected_test_patterns: []
+post_merge_hooks: []
 preflight_commands:
   - npm run typecheck
   - npm run lint

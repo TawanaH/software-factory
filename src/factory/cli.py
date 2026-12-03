@@ -6,6 +6,7 @@ import argparse
 import json
 import shutil
 import sys
+import time
 from pathlib import Path
 
 from . import __version__
@@ -16,25 +17,27 @@ from .config import (
     find_repo_config,
     load_factory_config,
     load_repo_configs,
+    state_home,
+)
+from .dashboard import (
+    collect_live_state,
+    format_terminal_status,
+    render_dashboard_html,
+    serve_dashboard,
 )
 from .dispatcher import Dispatcher
-from .doctor import run_doctor
+from .doctor import run_doctor, run_doctor_fix
 from .drivers import get_driver
 from .github import GitHubClient
+from .intake import draft_issue, post_drafted_issue
+from .notify import Notifier
+from .onboard import LABEL_SPECS, onboard_repo
 from .preflight import format_preflight, run_preflight
 from .retro import run_retro
 from .reviewer import run_review
 from .scheduler import install_schedule, uninstall_schedule
 from .telemetry import TelemetryStore
 from .watcher import Watcher
-
-LABEL_SPECS = [
-    ("queue", "0e8a16", "Queue this issue for the software factory"),
-    ("in_progress", "fbca04", "A factory worker is actively working on this issue"),
-    ("pr_open", "1d76db", "Factory PR is open with green CI, waiting for review / LGTM"),
-    ("blocked", "b60205", "Factory needs your input: reply on this issue to resume"),
-    ("complex", "5319e7", "Opt-in to the stronger worker_complex model for this issue"),
-]
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
@@ -43,7 +46,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
     gh = GitHubClient()
     driver = get_driver(config)
     telemetry = TelemetryStore()
-    dispatcher = Dispatcher(config, repos, gh, driver, telemetry=telemetry)
+    notifier = Notifier(config.notifications)
+    dispatcher = Dispatcher(config, repos, gh, driver, telemetry=telemetry, notifier=notifier)
     watcher = Watcher(config, repos, gh, driver, dispatch_fn=dispatcher.run)
     res = watcher.run(force=args.force)
     if res.dispatched:
@@ -71,7 +75,14 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     if not ok:
         print(f"Driver '{driver.name}' unavailable: {msg}", file=sys.stderr)
         return 1
-    actions = Dispatcher(config, repos, gh, driver, telemetry=TelemetryStore()).run()
+    actions = Dispatcher(
+        config,
+        repos,
+        gh,
+        driver,
+        telemetry=TelemetryStore(),
+        notifier=Notifier(config.notifications),
+    ).run()
     if not actions:
         print("nothing to do")
     else:
@@ -166,11 +177,10 @@ def cmd_init(args: argparse.Namespace) -> int:
     print(f"wrote template {example_dst}")
     print(
         "\nNext steps:\n"
-        f"  1. Edit {dst_cfg} (driver, models, max_workers)\n"
-        f"  2. Copy {example_dst} to {repos_dir}/<repo-name>.md and fill it in\n"
-        "  3. Run: factory setup-labels <owner/repo>\n"
-        "  4. Run: factory doctor\n"
-        "  5. Run: factory install-schedule\n"
+        f"  1. Edit {dst_cfg} (driver, models, max_workers, dashboard.bind)\n"
+        "  2. Run: factory onboard <owner/repo> --path /path/to/clone\n"
+        "  3. Run: factory doctor\n"
+        "  4. Run: factory install-schedule\n"
     )
     return 0
 
@@ -182,6 +192,61 @@ def cmd_setup_labels(args: argparse.Namespace) -> int:
         name = config.labels.get(key, DEFAULT_LABELS[key])
         gh.ensure_label(args.repo, name, color, desc)
         print(f"ok  {name} ({args.repo})")
+    return 0
+
+
+def cmd_onboard(args: argparse.Namespace) -> int:
+    config = load_factory_config()
+    gh = GitHubClient()
+    clone = Path(args.path) if args.path else None
+    res = onboard_repo(
+        repo=args.repo,
+        config=config,
+        gh=gh,
+        local_clone=clone,
+        t3_project=args.t3_project,
+        allowed_authors=args.allow_author or [],
+        setup_labels=not args.no_labels,
+        force=args.force,
+    )
+    print(f"onboarded {res.repo} -> {res.config_path}")
+    print(f"  base_branch:        {res.base_branch}")
+    print(f"  preflight_commands: {res.detected_commands or '(none detected)'}")
+    print(f"  protected_paths:    {res.detected_protected or '(none detected)'}")
+    if res.labels_created:
+        print(f"  labels ensured:     {', '.join(res.labels_created)}")
+    return 0
+
+
+def cmd_queue(args: argparse.Namespace) -> int:
+    config = load_factory_config()
+    repo = find_repo_config(args.repo)
+    if repo is None:
+        print(f"Repo '{args.repo}' not found in {config_home() / 'repos'}", file=sys.stderr)
+        return 1
+    driver = get_driver(config)
+    extra: list[str] = []
+    if args.urgent:
+        extra.append(config.labels["urgent"])
+    if args.complex:
+        extra.append(config.labels["complex"])
+    if args.auto_merge:
+        extra.append(config.labels["auto_merge"])
+
+    draft = draft_issue(args.request, repo, config, driver, extra_labels=extra)
+    print(f"Repo:   {repo.name}")
+    print(f"Labels: {', '.join(draft.labels)}")
+    print(f"Title:  {draft.title}\n")
+    print(draft.body)
+    if args.dry_run:
+        return 0
+    if not args.yes:
+        ans = input("\nCreate this GitHub issue? [y/N] ").strip().lower()
+        if ans not in {"y", "yes"}:
+            print("aborted")
+            return 0
+    url = post_drafted_issue(GitHubClient(), repo, draft)
+    print(f"\ncreated: {url}")
     return 0
 
 
@@ -215,6 +280,9 @@ def cmd_install_skills(args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
+    if args.fix:
+        for msg in run_doctor_fix():
+            print(f"[FIX ] {msg}")
     checks = run_doctor()
     failed = False
     for chk in checks:
@@ -232,22 +300,72 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 def cmd_status(args: argparse.Namespace) -> int:
     config = load_factory_config()
     repos = load_repo_configs()
-    summary = TelemetryStore().summarize(days=args.days)
-    print(f"software-factory v{__version__}")
-    print(f"  config dir:  {config_home()}")
-    print(f"  driver:      {config.driver}")
-    print(f"  max workers: {config.max_workers}")
-    print(f"  models:      worker={config.worker_model.model}, complex={config.worker_complex_model.model}, reviewer={config.reviewer_model.model}")
-    print(f"  repos ({len(repos)}):   {', '.join(r.name for r in repos) or '(none)'}")
-    print(f"\nLast {args.days} day(s) telemetry:")
-    print(f"  merged PRs:      {summary['total_merges']}")
-    rate = summary["first_pass_lgtm_rate"]
-    rate_str = f"{rate * 100:.0f}%" if rate is not None else "n/a"
-    print(f"  first-pass LGTM: {rate_str} ({summary['first_pass_merges']}/{summary['total_merges']})")
-    if summary["counts"]:
-        print(f"  events:          {summary['counts']}")
-    if summary["reviewer_categories"]:
-        print(f"  reviewer flags:  {summary['reviewer_categories']}")
+    gh = GitHubClient()
+    driver = get_driver(config)
+    telemetry = TelemetryStore()
+
+    def _print_once() -> None:
+        state = collect_live_state(
+            config=config,
+            repos=repos,
+            gh=gh,
+            driver=driver,
+            telemetry=telemetry,
+            days=args.days,
+            live=not args.offline,
+        )
+        if args.json:
+            print(json.dumps(state, indent=2))
+        else:
+            print(format_terminal_status(state))
+
+    if not args.watch:
+        _print_once()
+        return 0
+
+    interval = max(5, int(args.interval))
+    try:
+        while True:
+            print("\033[2J\033[H", end="")
+            _print_once()
+            print(f"\n[refreshing every {interval}s — Ctrl-C to stop]", flush=True)
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        return 0
+
+
+def cmd_dashboard(args: argparse.Namespace) -> int:
+    config = load_factory_config()
+    if args.serve:
+        bind = args.bind or config.dashboard.bind
+        port = args.port or config.dashboard.port
+        poll = args.poll or config.dashboard.poll_seconds
+        serve_dashboard(bind=bind, port=port, poll_seconds=poll, days=args.days)
+        return 0
+
+    repos = load_repo_configs()
+    state = collect_live_state(
+        config=config,
+        repos=repos,
+        gh=GitHubClient(),
+        driver=get_driver(config),
+        telemetry=TelemetryStore(),
+        days=args.days,
+        live=not args.offline,
+    )
+    if args.json:
+        print(json.dumps(state, indent=2))
+        return 0
+
+    html = render_dashboard_html(
+        initial_state=state,
+        live_mode=False,
+        poll_seconds=config.dashboard.poll_seconds,
+    )
+    out_path = Path(args.html).expanduser() if args.html else (state_home() / "dashboard.html")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(html, encoding="utf-8")
+    print(str(out_path))
     return 0
 
 
@@ -291,7 +409,7 @@ def build_parser() -> argparse.ArgumentParser:
     d = sub.add_parser("dispatch", help="Run one deterministic dispatch pass across all configured repos")
     d.set_defaults(func=cmd_dispatch)
 
-    pf = sub.add_parser("preflight", help="Run deterministic anti-slop diff audit and repo checks")
+    pf = sub.add_parser("preflight", help="Run deterministic anti-slop, security, and risk diff gate")
     pf.add_argument("--repo", default="", help="Repo owner/name or short name")
     pf.add_argument("--base", default="", help="Base branch to diff against")
     pf.add_argument("--cwd", default=".", help="Working tree path (default: .)")
@@ -324,27 +442,62 @@ def build_parser() -> argparse.ArgumentParser:
     ini.add_argument("--force", action="store_true", help="Overwrite existing config.json")
     ini.set_defaults(func=cmd_init)
 
+    ob = sub.add_parser("onboard", help="Auto-detect repo toolchain/CI, write repo config, and create labels")
+    ob.add_argument("repo", help="GitHub repository in owner/name format")
+    ob.add_argument("--path", default="", help="Path to local git clone")
+    ob.add_argument("--t3-project", default="", help="Optional T3 project UUID")
+    ob.add_argument("--allow-author", action="append", default=[], help="Additional trusted GitHub login (repeatable)")
+    ob.add_argument("--no-labels", action="store_true", help="Skip creating GitHub labels")
+    ob.add_argument("--force", action="store_true", help="Overwrite existing repo config")
+    ob.set_defaults(func=cmd_onboard)
+
+    q = sub.add_parser("queue", help="Draft a codebase-grounded GitHub issue via retro_model and queue it")
+    q.add_argument("request", help="Plain-English description of what you want built or fixed")
+    q.add_argument("--repo", required=True, help="Configured repo owner/name or short name")
+    q.add_argument("--urgent", action="store_true", help="Add factory:urgent priority label")
+    q.add_argument("--complex", action="store_true", help="Add factory:complex model label")
+    q.add_argument("--auto-merge", action="store_true", help="Add factory:auto-merge label")
+    q.add_argument("--dry-run", action="store_true", help="Print draft without creating GitHub issue")
+    q.add_argument("--yes", "-y", action="store_true", help="Create issue without interactive prompt")
+    q.set_defaults(func=cmd_queue)
+
     sl = sub.add_parser("setup-labels", help="Create or update factory labels on a GitHub repo")
     sl.add_argument("repo", help="GitHub repository in owner/name format")
     sl.set_defaults(func=cmd_setup_labels)
 
-    ins = sub.add_parser("install-schedule", help="Install 1-min watcher & daily retro schedule (Linux systemd / macOS launchd)")
+    ins = sub.add_parser("install-schedule", help="Install watcher timer, daily retro timer, and live dashboard service")
     ins.add_argument("--dry-run", action="store_true", help="Show files without installing")
     ins.set_defaults(func=cmd_install_schedule)
 
-    uns = sub.add_parser("uninstall-schedule", help="Remove installed watcher & retro schedules")
+    uns = sub.add_parser("uninstall-schedule", help="Remove installed watcher, retro, and dashboard services")
     uns.set_defaults(func=cmd_uninstall_schedule)
 
     isk = sub.add_parser("install-skills", help="Symlink skills into ~/.claude/skills (or custom --dest)")
     isk.add_argument("--dest", default="~/.claude/skills", help="Destination skills directory")
     isk.set_defaults(func=cmd_install_skills)
 
-    doc = sub.add_parser("doctor", help="Verify tools, config, repos, ADE driver, and scheduler")
+    doc = sub.add_parser("doctor", help="Verify tools, config, repos, ADE driver, scheduler, and dashboard")
+    doc.add_argument("--fix", action="store_true", help="Auto-repair missing labels, orphan worktrees, and stale threads")
     doc.set_defaults(func=cmd_doctor)
 
-    st = sub.add_parser("status", help="Show factory config and recent telemetry summary")
+    st = sub.add_parser("status", help="Show live multi-repo factory board and telemetry")
     st.add_argument("--days", type=int, default=7, help="Telemetry lookback days (default: 7)")
+    st.add_argument("--offline", action="store_true", help="Skip live GitHub/driver queries (local telemetry only)")
+    st.add_argument("--watch", action="store_true", help="Refresh terminal live every --interval seconds")
+    st.add_argument("--interval", type=int, default=15, help="Refresh interval for --watch (default: 15s)")
+    st.add_argument("--json", action="store_true", help="Output raw JSON state")
     st.set_defaults(func=cmd_status)
+
+    dash = sub.add_parser("dashboard", help="Render Mission Control HTML snapshot or serve live auto-refreshing UI")
+    dash.add_argument("--serve", action="store_true", help="Start lightweight read-only live HTTP server")
+    dash.add_argument("--bind", default="", help="Bind address: '127.0.0.1', 'tailscale', or explicit IP")
+    dash.add_argument("--port", type=int, default=0, help="HTTP port (default from config: 8765)")
+    dash.add_argument("--poll", type=int, default=0, help="Refresh interval & cache TTL in seconds (default: 15)")
+    dash.add_argument("--html", default="", help="Output path for static HTML snapshot")
+    dash.add_argument("--days", type=int, default=7, help="Telemetry lookback days (default: 7)")
+    dash.add_argument("--offline", action="store_true", help="Skip live GitHub queries for static snapshot")
+    dash.add_argument("--json", action="store_true", help="Print live state JSON instead of HTML")
+    dash.set_defaults(func=cmd_dashboard)
 
     pr = sub.add_parser("principles", help="List built-in engineering principles or print one by slug")
     pr.add_argument("name", nargs="?", default="", help="Optional principle slug (e.g. minimal-diff)")

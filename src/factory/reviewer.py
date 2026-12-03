@@ -116,9 +116,25 @@ def run_review(
     repo_text = repo.body if repo else ""
 
     # Run zero-token static diff scan so the reviewer immediately sees flagged suppressions,
-    # stubs, or dependency touches.
+    # stubs, secrets, test skips, or dependency touches.
     preflight_report = run_preflight(cwd=cwd, base=base, config=config, repo=repo, run_commands=False)
-    preflight_notes: list[str] = []
+    preflight_notes: list[str] = [
+        f"Preflight risk scorecard: **{preflight_report.risk.level}** ({', '.join(preflight_report.risk.reasons)})"
+    ]
+    if preflight_report.secrets:
+        preflight_notes.append(
+            "Potential secrets detected (BLOCKING):\n"
+            + "\n".join(f"- `{s.file}`: `{s.line_preview}`" for s in preflight_report.secrets[:10])
+        )
+    if preflight_report.test_skips:
+        preflight_notes.append(
+            "Test skip markers added (audit strictly — reject if silencing failing tests):\n"
+            + "\n".join(f"- `{s.file}`: `{s.line_preview}`" for s in preflight_report.test_skips[:10])
+        )
+    if preflight_report.deleted_test_files:
+        preflight_notes.append(
+            "Deleted test files: " + ", ".join(f"`{f}`" for f in preflight_report.deleted_test_files)
+        )
     if preflight_report.suppressions:
         preflight_notes.append(
             "Lint/type suppressions added (audit each against the keep-list):\n"

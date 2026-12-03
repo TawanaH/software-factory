@@ -1,0 +1,550 @@
+"""Tests for software-factory v3 features: self-healing, auto-merge, slash commands,
+fair-share scheduling, post-merge hooks, notifications, live Mission Control UI,
+onboard, intake, and upgraded telemetry/scheduler.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from factory.config import (  # noqa: E402
+    FactoryConfig,
+    ModelConfig,
+    NotificationConfig,
+    PathReviewerRule,
+    PostMergeHook,
+    RepoConfig,
+    parse_post_merge_hook,
+)
+from factory.dashboard import (  # noqa: E402
+    collect_live_state,
+    format_terminal_status,
+    make_dashboard_server,
+    render_dashboard_html,
+)
+from factory.dispatcher import Dispatcher  # noqa: E402
+from factory.drivers import WorkerStatus  # noqa: E402
+from factory.drivers.t3 import T3Driver  # noqa: E402
+from factory.github import parse_slash_command  # noqa: E402
+from factory.intake import draft_issue  # noqa: E402
+from factory.notify import Notifier  # noqa: E402
+from factory.onboard import detect_preflight_commands, detect_protected_paths, onboard_repo  # noqa: E402
+from factory.scheduler import render_launchd_plists, render_systemd_units  # noqa: E402
+from factory.telemetry import TelemetryStore  # noqa: E402
+
+
+class MultiRepoMockDriver:
+    name = "mock"
+
+    def __init__(self, state_dir: Path) -> None:
+        self.state_dir = state_dir
+        self.existing: dict[str, str] = {}
+        self.statuses: dict[str, WorkerStatus] = {}
+        self.launched: list[dict[str, Any]] = []
+        self.sent: list[dict[str, Any]] = []
+        self.archived: list[tuple[str, int]] = []
+
+    def is_available(self) -> tuple[bool, str]:
+        return True, "ok"
+
+    def find_worker(self, repo: RepoConfig, title: str) -> str | None:
+        return self.existing.get(title)
+
+    def list_workers(self, repo: RepoConfig) -> list[WorkerStatus]:
+        return [w for w in self.statuses.values() if repo.name in w.title]
+
+    def get_worker_status(self, repo: RepoConfig, title: str) -> WorkerStatus | None:
+        return self.statuses.get(title)
+
+    def launch_worker(
+        self,
+        repo: RepoConfig,
+        issue_num: int,
+        start_branch: str,
+        branch_name: str,
+        title: str,
+        prompt: str,
+        model: ModelConfig,
+    ) -> str:
+        self.launched.append(
+            {"repo": repo.name, "issue": issue_num, "start": start_branch, "model": model.model, "prompt": prompt}
+        )
+        tid = f"t-{repo.short_name}-{issue_num}-{len(self.launched)}"
+        self.existing[title] = tid
+        self.statuses[title] = WorkerStatus(ref=tid, title=title, state="running", model=model.model)
+        return tid
+
+    def send_to_worker(self, repo: RepoConfig, worker_ref: str, prompt: str, model: ModelConfig) -> str:
+        self.sent.append({"repo": repo.name, "ref": worker_ref, "prompt": prompt, "model": model.model})
+        return worker_ref
+
+    def run_one_shot(self, cwd: Path, prompt: str, model: ModelConfig, title: str, **_: Any) -> str:
+        return json.dumps({"title": "Add health check endpoint", "body": "## Done when\n- [ ] GET /health returns 200"})
+
+    def archive_issue_threads(self, repo: RepoConfig, issue_num: int) -> list[str]:
+        self.archived.append((repo.name, issue_num))
+        title = f"factory {repo.name}#{issue_num}"
+        self.existing.pop(title, None)
+        self.statuses.pop(title, None)
+        return [f"t-{issue_num}"]
+
+
+class MultiRepoMockGH:
+    def __init__(self, owner: str = "tawana") -> None:
+        self.owner = owner
+        self.issues_by_repo_label: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        self.issue_comments: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        self.prs_by_repo: dict[str, list[dict[str, Any]]] = {}
+        self.pr_issue_comments: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        self.pr_reviews: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        self.pr_review_comments: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        self.created_issues: list[tuple[str, str, str, list[str]]] = []
+        self.merged: list[tuple[str, int, str, str]] = []
+        self.pr_comments_posted: list[tuple[str, int, str]] = []
+        self.issue_comments_posted: list[tuple[str, int, str]] = []
+        self.label_edits: list[tuple[str, int, list[str], list[str]]] = []
+        self.closed_issues: list[tuple[str, int]] = []
+        self.labels_ensured: list[tuple[str, str]] = []
+
+    def get_owner(self) -> str:
+        return self.owner
+
+    def get_repo_info(self, repo: str) -> dict[str, Any]:
+        return {"default_branch": "main"}
+
+    def watch_snapshot(self, repo: str, labels: list[str]) -> dict[str, Any]:
+        issues = []
+        seen: set[int] = set()
+        for lbl in labels:
+            for iss in self.issues_by_repo_label.get((repo, lbl), []):
+                if iss["number"] not in seen:
+                    seen.add(iss["number"])
+                    issues.append(
+                        {
+                            "number": iss["number"],
+                            "title": iss.get("title", f"Issue #{iss['number']}"),
+                            "url": f"https://github.com/{repo}/issues/{iss['number']}",
+                            "createdAt": "2026-12-01T10:00:00Z",
+                            "updatedAt": "2026-12-01T11:00:00Z",
+                            "author": iss.get("author") or {"login": self.owner},
+                            "labels": {"nodes": iss.get("labels", [])},
+                        }
+                    )
+        prs = [
+            {
+                "number": p["number"],
+                "title": p.get("title", f"PR #{p['number']}"),
+                "url": p.get("url", f"https://github.com/{repo}/pull/{p['number']}"),
+                "headRefName": p["headRefName"],
+                "baseRefName": p.get("baseRefName", "main"),
+                "updatedAt": "2026-12-01T11:00:00Z",
+                "mergeable": p.get("mergeable", "MERGEABLE"),
+                "isDraft": False,
+                "commits": {"nodes": [{"commit": {"oid": "abc123", "statusCheckRollup": {"state": "SUCCESS"}}}]},
+            }
+            for p in self.prs_by_repo.get(repo, [])
+            if p.get("state", "OPEN").upper() == "OPEN"
+        ]
+        return {"data": {"repository": {"issues": {"nodes": issues}, "pullRequests": {"nodes": prs}}}}
+
+    def list_issues(self, repo: str, label: str, state: str = "open", author: str | None = None) -> list[dict[str, Any]]:
+        return list(self.issues_by_repo_label.get((repo, label), []))
+
+    def get_issue_api(self, repo: str, issue_num: int) -> dict[str, Any]:
+        return {"number": issue_num, "sub_issues_summary": {"total": 0}}
+
+    def list_issue_comments(self, repo: str, issue_num: int) -> list[dict[str, Any]]:
+        return list(self.issue_comments.get((repo, issue_num), []))
+
+    def list_issue_timeline(self, repo: str, issue_num: int) -> list[dict[str, Any]]:
+        return []
+
+    def list_blocked_by(self, repo: str, issue_num: int) -> list[dict[str, Any]]:
+        return []
+
+    def branch_exists(self, repo: str, branch: str) -> bool:
+        return True
+
+    def delete_remote_branch(self, repo: str, branch: str) -> bool:
+        return True
+
+    def edit_issue_labels(self, repo: str, issue_num: int, add: list[str] | None = None, remove: list[str] | None = None) -> None:
+        self.label_edits.append((repo, issue_num, list(add or []), list(remove or [])))
+
+    def comment_issue(self, repo: str, issue_num: int, body: str) -> None:
+        self.issue_comments_posted.append((repo, issue_num, body))
+
+    def close_issue(self, repo: str, issue_num: int, comment: str) -> None:
+        self.closed_issues.append((repo, issue_num))
+
+    def list_prs(self, repo: str, state: str = "all", head: str | None = None, base: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        out = []
+        for p in self.prs_by_repo.get(repo, []):
+            if state != "all" and p.get("state", "").lower() != state.lower():
+                continue
+            if head and p.get("headRefName") != head:
+                continue
+            if base and p.get("baseRefName") != base:
+                continue
+            out.append(p)
+        return out[:limit]
+
+    def get_pr(self, repo: str, pr_num: int) -> dict[str, Any]:
+        for p in self.prs_by_repo.get(repo, []):
+            if p["number"] == pr_num:
+                return p
+        return {}
+
+    def list_pr_review_comments(self, repo: str, pr_num: int) -> list[dict[str, Any]]:
+        return list(self.pr_review_comments.get((repo, pr_num), []))
+
+    def list_pr_reviews(self, repo: str, pr_num: int) -> list[dict[str, Any]]:
+        return list(self.pr_reviews.get((repo, pr_num), []))
+
+    def list_pr_issue_comments(self, repo: str, pr_num: int) -> list[dict[str, Any]]:
+        return list(self.pr_issue_comments.get((repo, pr_num), []))
+
+    def comment_pr(self, repo: str, pr_num: int, body: str) -> None:
+        self.pr_comments_posted.append((repo, pr_num, body))
+
+    def edit_pr_base(self, repo: str, pr_num: int, base: str) -> None:
+        pass
+
+    def merge_pr(self, repo: str, pr_num: int, method: str, head_sha: str) -> None:
+        self.merged.append((repo, pr_num, method, head_sha))
+
+    def create_issue(self, repo: str, title: str, body: str, labels: list[str] | None = None) -> str:
+        self.created_issues.append((repo, title, body, list(labels or [])))
+        return f"https://github.com/{repo}/issues/{len(self.created_issues) + 100}"
+
+    def ensure_label(self, repo: str, name: str, color: str, description: str) -> None:
+        self.labels_ensured.append((repo, name))
+
+
+class TestV3Features(unittest.TestCase):
+    def test_slash_command_parser(self) -> None:
+        self.assertEqual(parse_slash_command("/rebase"), ("rebase", ""))
+        self.assertEqual(parse_slash_command("/opus try a cleaner design"), ("escalate", "try a cleaner design"))
+        self.assertEqual(parse_slash_command("/split break by module"), ("split", "break by module"))
+        self.assertIsNone(parse_slash_command("🏭 /rebase"))
+        self.assertIsNone(parse_slash_command("Looks good to me"))
+
+    def test_desync_recovery_and_conflict_auto_heal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            cfg = FactoryConfig()
+            repo = RepoConfig(name="acme/app", file_path=state / "app.md")
+            gh = MultiRepoMockGH()
+            drv = MultiRepoMockDriver(state)
+            now = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+            # Issue 1: stuck in factory:in-progress even though worker settled with green PR
+            gh.issues_by_repo_label[("acme/app", "factory:in-progress")] = [
+                {"number": 1, "labels": [{"name": "factory:in-progress"}]}
+            ]
+            drv.statuses["factory acme/app#1"] = WorkerStatus(
+                ref="t-1", title="factory acme/app#1", state="settled", model="claude-sonnet-5-5", settled=True
+            )
+            # Issue 2: PR open with merge conflicts -> auto-heal wakes worker
+            gh.issues_by_repo_label[("acme/app", "factory:pr-open")] = [
+                {"number": 2, "labels": [{"name": "factory:pr-open"}]}
+            ]
+            gh.prs_by_repo["acme/app"] = [
+                {
+                    "number": 10,
+                    "state": "OPEN",
+                    "headRefName": "factory/issue-1",
+                    "baseRefName": "main",
+                    "mergeable": "MERGEABLE",
+                    "statusCheckRollup": [{"conclusion": "SUCCESS", "status": "COMPLETED"}],
+                    "commits": [{"oid": "sha1", "committedDate": "2026-12-01T11:00:00Z"}],
+                },
+                {
+                    "number": 20,
+                    "state": "OPEN",
+                    "headRefName": "factory/issue-2",
+                    "baseRefName": "main",
+                    "mergeable": "CONFLICTING",
+                    "statusCheckRollup": [{"conclusion": "SUCCESS", "status": "COMPLETED"}],
+                    "commits": [{"oid": "sha2", "committedDate": "2026-12-01T11:00:00Z"}],
+                },
+            ]
+
+            d = Dispatcher(cfg, [repo], gh, drv, telemetry=TelemetryStore(state), now_fn=lambda: now)
+            actions = d.run()
+            self.assertTrue(any("reconciled-pr-open acme/app#1" in a for a in actions))
+            self.assertTrue(any("auto-heal-conflict acme/app#2" in a for a in actions))
+            self.assertEqual(len(drv.launched), 1)
+            self.assertEqual(drv.launched[0]["issue"], 2)
+
+    def test_auto_merge_and_sticky_lgtm_and_allowed_authors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            cfg = FactoryConfig()
+            repo = RepoConfig(
+                name="acme/app",
+                file_path=state / "app.md",
+                allowed_authors=["teammate"],
+                protected_paths=[PathReviewerRule("infra/", "@ops")],
+            )
+            gh = MultiRepoMockGH()
+            drv = MultiRepoMockDriver(state)
+            now = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+            gh.issues_by_repo_label[("acme/app", "factory:pr-open")] = [
+                # Issue 1: safe auto-merge -> merges automatically
+                {"number": 1, "labels": [{"name": "factory:pr-open"}, {"name": "factory:auto-merge"}]},
+                # Issue 2: auto-merge touching protected path -> pauses cleanly
+                {"number": 2, "labels": [{"name": "factory:pr-open"}, {"name": "factory:auto-merge"}]},
+                # Issue 3: teammate LGTM before auto-rebase commit -> sticky LGTM merges!
+                {"number": 3, "labels": [{"name": "factory:pr-open"}]},
+            ]
+            gh.prs_by_repo["acme/app"] = [
+                {
+                    "number": 10,
+                    "state": "OPEN",
+                    "headRefName": "factory/issue-1",
+                    "baseRefName": "main",
+                    "mergeable": "MERGEABLE",
+                    "body": "### Verification\n- **Risk:** **LOW**\n- Independent review: clean",
+                    "files": [{"path": "src/util.py"}],
+                    "statusCheckRollup": [{"conclusion": "SUCCESS", "status": "COMPLETED"}],
+                    "commits": [{"oid": "sha1", "committedDate": "2026-12-01T11:00:00Z"}],
+                },
+                {
+                    "number": 20,
+                    "state": "OPEN",
+                    "headRefName": "factory/issue-2",
+                    "baseRefName": "main",
+                    "mergeable": "MERGEABLE",
+                    "body": "Independent review: clean",
+                    "files": [{"path": "infra/vpc.tf"}],
+                    "statusCheckRollup": [{"conclusion": "SUCCESS", "status": "COMPLETED"}],
+                    "commits": [{"oid": "sha2", "committedDate": "2026-12-01T11:00:00Z"}],
+                },
+                {
+                    "number": 30,
+                    "state": "OPEN",
+                    "headRefName": "factory/issue-3",
+                    "baseRefName": "main",
+                    "mergeable": "MERGEABLE",
+                    "files": [{"path": "src/api.py"}],
+                    "statusCheckRollup": [{"conclusion": "SUCCESS", "status": "COMPLETED"}],
+                    "commits": [{"oid": "sha3-rebased", "committedDate": "2026-12-01T11:30:00Z"}],
+                },
+            ]
+            gh.pr_issue_comments[("acme/app", 30)] = [
+                {"id": 1, "user": {"login": "teammate"}, "body": "LGTM", "created_at": "2026-12-01T11:00:00Z"},
+                {"id": 2, "user": {"login": "tawana"}, "body": "🏭 Auto-heal (1/2): detected merge conflicts against `main`; waking worker.", "created_at": "2026-12-01T11:10:00Z"},
+            ]
+
+            d = Dispatcher(cfg, [repo], gh, drv, telemetry=TelemetryStore(state), now_fn=lambda: now)
+            d.run()
+            self.assertIn(("acme/app", 10, "squash", "sha1"), gh.merged)
+            self.assertIn(("acme/app", 30, "squash", "sha3-rebased"), gh.merged)
+            self.assertNotIn(("acme/app", 20, "squash", "sha2"), gh.merged)
+            self.assertTrue(any(p == 20 and "Not auto-merging" in b for _, p, b in gh.pr_comments_posted))
+
+    def test_fair_share_round_robin_and_urgent_lane(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            cfg = FactoryConfig(max_workers=3)
+            r1 = RepoConfig(name="acme/alpha", file_path=state / "alpha.md")
+            r2 = RepoConfig(name="acme/beta", file_path=state / "beta.md")
+            gh = MultiRepoMockGH()
+            drv = MultiRepoMockDriver(state)
+
+            gh.issues_by_repo_label[("acme/alpha", "factory")] = [
+                {"number": 1, "body": "", "labels": [{"name": "factory"}]},
+                {"number": 2, "body": "", "labels": [{"name": "factory"}]},
+                {"number": 3, "body": "", "labels": [{"name": "factory"}]},
+            ]
+            gh.issues_by_repo_label[("acme/beta", "factory")] = [
+                {"number": 10, "body": "", "labels": [{"name": "factory"}]},
+                {"number": 11, "body": "", "labels": [{"name": "factory"}, {"name": "factory:urgent"}]},
+            ]
+
+            d = Dispatcher(cfg, [r1, r2], gh, drv, telemetry=TelemetryStore(state))
+            d.run()
+            # Expected order: beta#11 (urgent first), then alpha#1, then beta#10 (fair-share!)
+            self.assertEqual([(x["repo"], x["issue"]) for x in drv.launched], [
+                ("acme/beta", 11),
+                ("acme/alpha", 1),
+                ("acme/beta", 10),
+            ])
+
+    def test_slash_commands_and_post_merge_hooks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            cfg = FactoryConfig()
+            hook = parse_post_merge_hook("issue: acme/downstream | Sync {short_repo}@{short_sha} | From {pr_url} | factory")
+            assert hook is not None
+            repo = RepoConfig(name="acme/upstream", file_path=state / "up.md", post_merge_hooks=[hook])
+            gh = MultiRepoMockGH()
+            drv = MultiRepoMockDriver(state)
+
+            # Issue 5: /cancel via comment
+            gh.issues_by_repo_label[("acme/upstream", "factory:blocked")] = [
+                {"number": 5, "labels": [{"name": "factory:blocked"}]}
+            ]
+            gh.issue_comments[("acme/upstream", 5)] = [
+                {"id": 99, "user": {"login": "tawana"}, "body": "/cancel"}
+            ]
+            # Issue 6: merged while still labeled factory:in-progress -> cleanup + post_merge_hook fires!
+            gh.issues_by_repo_label[("acme/upstream", "factory:in-progress")] = [
+                {"number": 6, "state": "OPEN", "labels": [{"name": "factory:in-progress"}]}
+            ]
+            gh.prs_by_repo["acme/upstream"] = [
+                {
+                    "number": 60,
+                    "state": "MERGED",
+                    "mergedAt": "2026-12-01T11:30:00Z",
+                    "mergeCommit": {"oid": "deadbeef1234567890"},
+                    "headRefName": "factory/issue-6",
+                    "baseRefName": "main",
+                    "url": "https://github.com/acme/upstream/pull/60",
+                }
+            ]
+
+            d = Dispatcher(cfg, [repo], gh, drv, telemetry=TelemetryStore(state))
+            d.run()
+            self.assertIn(("acme/upstream", 5), drv.archived)
+            self.assertIn(("acme/upstream", 6), gh.closed_issues)
+            self.assertEqual(len(gh.created_issues), 1)
+            self.assertEqual(gh.created_issues[0][0], "acme/downstream")
+            self.assertIn("upstream@deadbeef12", gh.created_issues[0][1])
+
+    def test_telemetry_cycle_time_and_autonomy_rate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TelemetryStore(Path(tmp))
+            t0 = datetime.now(timezone.utc) - timedelta(minutes=20)
+            t1 = t0 + timedelta(minutes=10)
+            with store.events_path.open("w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ts": t0.isoformat().replace("+00:00", "Z"), "event": "issue_claimed", "repo": "a/b", "issue": 1}) + "\n")
+                fh.write(json.dumps({"ts": t1.isoformat().replace("+00:00", "Z"), "event": "pr_merged", "repo": "a/b", "issue": 1, "auto_merged": True}) + "\n")
+                fh.write(json.dumps({"ts": t1.isoformat().replace("+00:00", "Z"), "event": "auto_healed", "repo": "a/b", "issue": 1}) + "\n")
+            s = store.summarize(days=1)
+            self.assertEqual(s["total_merges"], 1)
+            self.assertEqual(s["auto_merged_count"], 1)
+            self.assertEqual(s["auto_healed_count"], 1)
+            self.assertEqual(s["autonomy_rate"], 1.0)
+            self.assertEqual(s["median_cycle_minutes"], 10.0)
+
+    def test_dashboard_state_html_and_live_http_server(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            cfg = FactoryConfig()
+            repo = RepoConfig(name="acme/app", file_path=state_dir / "app.md")
+            gh = MultiRepoMockGH()
+            drv = MultiRepoMockDriver(state_dir)
+            gh.issues_by_repo_label[("acme/app", "factory")] = [
+                {"number": 7, "title": "Add rate limiter", "labels": [{"name": "factory"}, {"name": "factory:urgent"}]}
+            ]
+            st = collect_live_state(cfg, [repo], gh, drv, TelemetryStore(state_dir), days=7, live=True)
+            self.assertEqual(st["totals"]["queued"], 1)
+            term = format_terminal_status(st)
+            self.assertIn("acme/app", term)
+            self.assertIn("URGENT", term)
+
+            html = render_dashboard_html(st, live_mode=False)
+            self.assertIn("Software Factory", html)
+            self.assertIn("Add rate limiter", html)
+
+            server = make_dashboard_server("127.0.0.1", 0, poll_seconds=15)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(json.loads(resp.read().decode()), {"ok": True})
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn("Mission Control", resp.read().decode())
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_scheduler_includes_dashboard_service(self) -> None:
+        cfg = FactoryConfig()
+        cfg.dashboard.enabled = True
+        cfg.dashboard.bind = "tailscale"
+        cfg.dashboard.port = 8765
+        units = render_systemd_units(Path("/opt/factory/bin/factory"), cfg)
+        self.assertIn("software-factory-dashboard.service", units)
+        self.assertIn("--bind tailscale", units["software-factory-dashboard.service"])
+
+        plists = render_launchd_plists(Path("/opt/factory/bin/factory"), cfg, Path("/tmp/logs"))
+        self.assertIn("dev.software-factory.dashboard.plist", plists)
+
+    def test_onboard_detects_toolchains_and_writes_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone = root / "repo"
+            clone.mkdir()
+            (clone / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+            (clone / "uv.lock").write_text("", encoding="utf-8")
+            (clone / "migrations").mkdir()
+
+            self.assertEqual(detect_preflight_commands(clone), ["uv run pytest -q"])
+            self.assertEqual(detect_protected_paths(clone), ["migrations/: a human reviewer"])
+
+            gh = MultiRepoMockGH()
+            res = onboard_repo("acme/demo", FactoryConfig(), gh, local_clone=clone, home=root / "cfg")
+            self.assertTrue(res.config_path.exists())
+            self.assertEqual(len(res.labels_created), 7)
+
+    def test_intake_draft_and_notifier_filtering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = RepoConfig(name="acme/demo", file_path=Path(tmp) / "demo.md")
+            draft = draft_issue("Add health endpoint", repo, FactoryConfig(), MultiRepoMockDriver(Path(tmp)), extra_labels=["factory:urgent"])
+            self.assertEqual(draft.title, "Add health endpoint" if False else "Add health check endpoint")
+            self.assertIn("factory", draft.labels)
+            self.assertIn("factory:urgent", draft.labels)
+
+            n = Notifier(NotificationConfig(webhook_url="", events=["blocked"]))
+            self.assertFalse(n.send("blocked", "t", "m"))
+
+    def test_t3_driver_parses_live_worker_statuses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            drv = T3Driver(FactoryConfig(), state_dir=Path(tmp))
+            repo = RepoConfig(name="acme/demo", file_path=Path(tmp) / "demo.md", t3_project="proj-1")
+            payload = json.dumps([
+                {
+                    "threadId": "tid-1",
+                    "title": "factory acme/demo#42",
+                    "status": "running",
+                    "model": "claude-sonnet-5-5",
+                    "providerInstanceId": "claudeAgent",
+                    "settled": False,
+                    "link": "https://app.t3.codes/threads/1",
+                    "updatedAt": "2026-12-01T12:00:00Z",
+                },
+                {
+                    "threadId": "tid-2",
+                    "title": "Unrelated chat",
+                    "status": "completed",
+                },
+            ])
+            with patch.object(drv, "_run") as mrun:
+                mrun.return_value.returncode = 0
+                mrun.return_value.stdout = payload
+                workers = drv.list_workers(repo)
+                self.assertEqual(len(workers), 1)
+                self.assertEqual(workers[0].state, "running")
+                self.assertEqual(workers[0].link, "https://app.t3.codes/threads/1")
+
+
+if __name__ == "__main__":
+    unittest.main()

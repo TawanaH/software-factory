@@ -2,8 +2,10 @@
   "driver": "t3",
   "max_workers": 3,
   "stuck_timeout_hours": 4,
+  "crash_timeout_minutes": 15,
   "lgtm_ci_wait_hours": 1,
   "max_watch_retries": 3,
+  "max_auto_heals": 2,
   "models": {
     "worker": {
       "provider": "claudeAgent",
@@ -47,12 +49,29 @@
     "open_factory_issues": false,
     "factory_repo": ""
   },
+  "dashboard": {
+    "enabled": true,
+    "bind": "127.0.0.1",
+    "port": 8765,
+    "poll_seconds": 15
+  },
+  "notifications": {
+    "webhook_url": "",
+    "events": [
+      "pr_ready",
+      "blocked",
+      "escalated",
+      "auto_merged"
+    ]
+  },
   "labels": {
     "queue": "factory",
     "in_progress": "factory:in-progress",
     "pr_open": "factory:pr-open",
     "blocked": "factory:blocked",
-    "complex": "factory:complex"
+    "complex": "factory:complex",
+    "urgent": "factory:urgent",
+    "auto_merge": "factory:auto-merge"
   },
   "driver_options": {}
 }

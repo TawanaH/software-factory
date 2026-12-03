@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,19 @@ from ..config import FactoryConfig, ModelConfig, RepoConfig, state_home
 
 class DriverError(RuntimeError):
     pass
+
+
+@dataclass
+class WorkerStatus:
+    ref: str
+    title: str
+    state: str = "unknown"  # "running" | "idle" | "settled" | "failed" | "unknown"
+    model: str = ""
+    provider: str = ""
+    settled: bool = False
+    link: str = ""
+    updated_at: str = ""
+
 
 
 class BaseDriver(ABC):
@@ -68,6 +82,18 @@ class BaseDriver(ABC):
     def archive_issue_threads(self, repo: RepoConfig, issue_num: int) -> list[str]:
         """Archive finished ADE threads for an issue once its PR is merged or closed."""
         return []
+
+    def list_workers(self, repo: RepoConfig) -> list[WorkerStatus]:
+        """Return live worker thread/session statuses for a repo (best-effort, 0 tokens)."""
+        return []
+
+    def get_worker_status(self, repo: RepoConfig, title: str) -> WorkerStatus | None:
+        """Return live status for a single worker by exact title, if available."""
+        for worker in self.list_workers(repo):
+            if worker.title == title:
+                return worker
+        return None
+
 
 
 def worktree_path_for(state_dir: Path, repo: RepoConfig, issue_num: int) -> Path:

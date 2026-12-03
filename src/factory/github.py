@@ -6,10 +6,20 @@ import json
 import re
 import subprocess
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 
 BOT_PREFIX = "🏭"
+
+SLASH_COMMAND_ALIASES = {
+    "rebase": "rebase",
+    "escalate": "escalate",
+    "opus": "escalate",
+    "retry": "retry",
+    "pause": "pause",
+    "cancel": "cancel",
+    "split": "split",
+}
 
 WATCH_GRAPHQL = """
 query($owner: String!, $name: String!, $labels: [String!]) {
@@ -17,17 +27,24 @@ query($owner: String!, $name: String!, $labels: [String!]) {
     issues(states: OPEN, first: 100, labels: $labels) {
       nodes {
         number
+        title
+        url
+        createdAt
         updatedAt
+        author { login }
         labels(first: 20) { nodes { name } }
       }
     }
     pullRequests(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
       nodes {
         number
+        title
+        url
         headRefName
         baseRefName
         updatedAt
         mergeable
+        isDraft
         commits(last: 1) {
           nodes {
             commit {
@@ -81,6 +98,32 @@ def is_lgtm(body: str | None) -> bool:
     return cleaned.lower() == "lgtm"
 
 
+def parse_slash_command(body: str | None) -> tuple[str, str] | None:
+    """Parse a leading `/command [args]` from a human comment.
+
+    Returns (canonical_command, arg_text) or None.
+    """
+    if not body or is_bot_comment(body):
+        return None
+    first_line = ""
+    for line in body.splitlines():
+        s = line.strip()
+        if s:
+            first_line = s
+            break
+    if not first_line.startswith("/"):
+        return None
+    m = re.match(r"^/([a-zA-Z0-9_-]+)(?:\s+(.*))?$", first_line)
+    if not m:
+        return None
+    raw_cmd = m.group(1).lower()
+    canonical = SLASH_COMMAND_ALIASES.get(raw_cmd)
+    if not canonical:
+        return None
+    arg = (m.group(2) or "").strip()
+    return canonical, arg
+
+
 def extract_base_branch(issue_body: str | None) -> str | None:
     if not issue_body:
         return None
@@ -125,6 +168,9 @@ class GitHubClient:
     def get_owner(self) -> str:
         res = self._run(["api", "user", "--jq", ".login"])
         return res.stdout.strip()
+
+    def get_repo_info(self, repo: str) -> dict[str, Any]:
+        return self._json(["api", f"repos/{repo}"]) or {}
 
     def watch_snapshot(self, repo: str, labels: list[str]) -> dict[str, Any]:
         owner, name = repo.split("/", 1)
@@ -272,6 +318,7 @@ class GitHubClient:
         state: str = "all",
         head: str | None = None,
         base: str | None = None,
+        limit: int = 100,
     ) -> list[dict[str, Any]]:
         args = [
             "pr",
@@ -281,9 +328,9 @@ class GitHubClient:
             "--state",
             state,
             "--limit",
-            "100",
+            str(limit),
             "--json",
-            "number,state,headRefName,baseRefName,url,mergedAt,updatedAt",
+            "number,title,state,headRefName,baseRefName,url,mergedAt,mergeCommit,updatedAt",
         ]
         if head:
             args.extend(["--head", head])
@@ -301,7 +348,7 @@ class GitHubClient:
                     "--repo",
                     repo,
                     "--json",
-                    "number,state,headRefName,baseRefName,url,mergeable,commits,statusCheckRollup,files,reviewDecision,mergedAt,updatedAt",
+                    "number,title,body,state,headRefName,baseRefName,url,mergeable,commits,statusCheckRollup,files,reviewDecision,mergedAt,mergeCommit,updatedAt",
                 ]
             )
             or {}
