@@ -581,8 +581,8 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     --line: #e6e5e0;
     --line-soft: #efeee8;
     --line-2: #cfcdc4;
-    --accent: #f54e00;
-    --accent-2: #d04200;
+    --accent: #26251e;
+    --accent-2: #3d3b32;
     --on-accent: #ffffff;
     --ok: #1f8a65;
     --err: #cf2d56;
@@ -618,8 +618,9 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     --line: #2e2b22;
     --line-soft: #26231b;
     --line-2: #3d392e;
-    --accent: #f54e00;
-    --accent-2: #d04200;
+    --accent: #f3f2ed;
+    --accent-2: #d8d5cb;
+    --on-accent: #14120b;
     --ok: #4fb88f;
     --err: #e8577a;
     --warn: #d9a352;
@@ -685,10 +686,10 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   .dot.edit { background: var(--t-edit); }
   .dot.done { background: var(--t-done); }
   .dot.accent { background: var(--accent); }
-  .pulse { position: relative; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
+  .pulse { position: relative; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
   .pulse::after {
     content: ""; position: absolute; inset: -4px; border-radius: 50%;
-    border: 1.5px solid var(--accent); opacity: 0; animation: ring 2.4s cubic-bezier(.2,.7,.3,1) infinite;
+    border: 1.5px solid var(--ok); opacity: 0; animation: ring 2.4s cubic-bezier(.2,.7,.3,1) infinite;
   }
   .pulse.err { background: var(--err); }
   .pulse.err::after { display: none; }
