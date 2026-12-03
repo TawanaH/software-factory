@@ -37,7 +37,8 @@ from .retro import run_retro
 from .reviewer import run_review
 from .scheduler import install_schedule, uninstall_schedule
 from .telemetry import TelemetryStore
-from .updater import UpdateError, notify_desktop, self_update
+from .notify import notify_desktop
+from .updater import UpdateError, self_update
 from .watcher import Watcher
 
 
@@ -273,7 +274,7 @@ def cmd_self_update(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001 - every failure must reach the user
         detail = str(exc) or type(exc).__name__
         print(f"self-update failed: {detail}", file=sys.stderr)
-        notify_desktop("Software factory update failed", detail.splitlines()[0])
+        notify_desktop("Software factory update failed", detail.splitlines()[0], urgency="critical")
         return 1
     return 0
 

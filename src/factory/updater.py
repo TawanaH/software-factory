@@ -191,16 +191,3 @@ def self_update(
     state_dir.mkdir(parents=True, exist_ok=True)
     applied_file.write_text(current, encoding="utf-8")
     return logs
-
-
-def notify_desktop(title: str, message: str) -> None:
-    """Best-effort desktop alert; the journal/log keeps the full error either way."""
-    if shutil.which("notify-send"):
-        subprocess.run(["notify-send", "--urgency=critical", title, message], capture_output=True, check=False)
-    elif shutil.which("osascript"):
-        script = f"display notification {_applescript_str(message)} with title {_applescript_str(title)}"
-        subprocess.run(["osascript", "-e", script], capture_output=True, check=False)
-
-
-def _applescript_str(text: str) -> str:
-    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'

@@ -56,10 +56,12 @@
     "poll_seconds": 15
   },
   "notifications": {
+    "desktop": true,
     "webhook_url": "",
     "events": [
       "pr_ready",
       "blocked",
+      "merge_refused",
       "escalated",
       "auto_merged"
     ]

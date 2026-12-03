@@ -1,12 +1,15 @@
-"""Zero-spam stdlib webhook notifier (Discord, Slack, ntfy, or generic JSON).
+"""Zero-spam notifier: desktop popups and/or a stdlib webhook (Discord, Slack, ntfy, or generic JSON).
 
 Fires only on actionable state transitions configured under `notifications.events`.
-Failures never crash the dispatcher.
+Failures never crash the dispatcher. Desktop matters because the factory posts on GitHub as
+the human, and GitHub never notifies people about their own comments.
 """
 
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -22,7 +25,11 @@ class Notifier:
 
     @property
     def enabled(self) -> bool:
-        return bool(self.config.webhook_url)
+        return bool(self.config.webhook_url) or self.config.desktop
+
+    def wants(self, event: str) -> bool:
+        """Whether `send` would try to deliver this event (False means filtered out, not failed)."""
+        return self.enabled and (not self.config.events or event in self.config.events)
 
     def send(
         self,
@@ -40,7 +47,12 @@ class Notifier:
         if self.config.events and event not in self.config.events:
             return False
 
+        sent = False
+        if self.config.desktop:
+            sent = notify_desktop(title, f"{message}\n{url}" if url else message)
         webhook = self.config.webhook_url
+        if not webhook:
+            return sent
         parsed = urllib.parse.urlparse(webhook)
         host = (parsed.hostname or "").lower()
 
@@ -80,3 +92,22 @@ class Notifier:
                 return 200 <= resp.status < 300
         except (urllib.error.URLError, OSError, ValueError):
             return False
+
+
+def notify_desktop(title: str, message: str, urgency: str = "normal") -> bool:
+    """Best-effort desktop popup (notify-send on Linux, osascript on macOS)."""
+    if shutil.which("notify-send"):
+        # "--" so a message starting with "-" isn't read as an option.
+        cmd = ["notify-send", "--app-name=Software factory", f"--urgency={urgency}", "--", title, message]
+    elif shutil.which("osascript"):
+        cmd = ["osascript", "-e", f"display notification {_applescript_str(message)} with title {_applescript_str(title)}"]
+    else:
+        return False
+    try:
+        return subprocess.run(cmd, capture_output=True, timeout=10, check=False).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _applescript_str(text: str) -> str:
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'

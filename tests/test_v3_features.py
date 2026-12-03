@@ -6,6 +6,7 @@ onboard, intake, and upgraded telemetry/scheduler.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -577,6 +578,91 @@ class TestV3Features(unittest.TestCase):
                     gh.pr_reviews[("acme/app", 10)] = [{"id": 53, "user": {"login": "tawana"}, "body": body, "submitted_at": ts}]
                 actions = Dispatcher(FactoryConfig(), [repo], gh, drv, telemetry=TelemetryStore(state)).run()
                 self.assertEqual(any(a.startswith("unblocked acme/app#1") for a in actions), should_unblock)
+
+    def test_new_question_notifies_once_and_answered_or_paused_ones_do_not(self) -> None:
+        class RecordingNotifier(Notifier):
+            def __init__(self) -> None:
+                super().__init__(NotificationConfig(desktop=True))
+                self.sent: list[tuple[str, str]] = []
+
+            def send(self, event: str, title: str, message: str, **_: Any) -> bool:
+                self.sent.append((event, message))
+                return True
+
+        cases = [
+            ("unanswered question", "🏭 A or B? I'd pick B.", [], 1),
+            ("already answered", "🏭 A or B? I'd pick B.", [{"id": 61, "user": {"login": "tawana"}, "body": "B", "created_at": "2026-12-01T12:05:00Z"}], 0),
+            ("paused by the human", "🏭 Command `/pause` applied [cmd:issue:9]. Reply here to resume.", [], 0),
+            ("bare marker", "🏭", [], 1),
+        ]
+        for name, question, replies, expected in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp)
+                repo = RepoConfig(name="acme/app", file_path=state / "app.md")
+                gh = MultiRepoMockGH()
+                gh.issues_by_repo_label[("acme/app", "factory:blocked")] = [
+                    {"number": 4, "body": "", "labels": [{"name": "factory:blocked"}]},
+                ]
+                gh.issue_comments[("acme/app", 4)] = [
+                    {"id": 60, "user": {"login": "tawana"}, "body": question, "created_at": "2026-12-01T12:00:00Z"},
+                    *replies,
+                ]
+                notifier = RecordingNotifier()
+                tel = TelemetryStore(state)
+                # Two passes for the unanswered case prove "once"; an answered issue leaves the blocked label on GitHub.
+                now = datetime(2026, 12, 1, 12, 30, 0, tzinfo=timezone.utc)
+                for _ in range(2 if expected else 1):
+                    Dispatcher(FactoryConfig(), [repo], gh, MultiRepoMockDriver(state), telemetry=tel, notifier=notifier, now_fn=lambda: now).run()
+                blocked = [m for e, m in notifier.sent if e == "blocked"]
+                self.assertEqual(len(blocked), expected)
+                if name == "unanswered question":
+                    self.assertEqual(blocked[0], "A or B? I'd pick B.")
+
+    def test_question_notification_retries_after_a_failed_send_and_skips_stale_ones(self) -> None:
+        class FlakyNotifier(Notifier):
+            def __init__(self) -> None:
+                super().__init__(NotificationConfig(desktop=True))
+                self.results = [False, True]
+                self.calls = 0
+
+            def send(self, event: str, title: str, message: str, **_: Any) -> bool:
+                self.calls += 1
+                return self.results.pop(0)
+
+        for name, created, expected_calls in [("fresh", "2026-12-01T12:00:00Z", 2), ("stale", "2026-11-20T12:00:00Z", 0)]:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp)
+                repo = RepoConfig(name="acme/app", file_path=state / "app.md")
+                gh = MultiRepoMockGH()
+                gh.issues_by_repo_label[("acme/app", "factory:blocked")] = [
+                    {"number": 4, "body": "", "labels": [{"name": "factory:blocked"}]},
+                ]
+                gh.issue_comments[("acme/app", 4)] = [
+                    {"id": 60, "user": {"login": "tawana"}, "body": "🏭 A or B?", "created_at": created},
+                ]
+                notifier = FlakyNotifier()
+                tel = TelemetryStore(state)
+                now = datetime(2026, 12, 1, 12, 30, 0, tzinfo=timezone.utc)
+                for _ in range(3):
+                    Dispatcher(FactoryConfig(), [repo], gh, MultiRepoMockDriver(state), telemetry=tel, notifier=notifier, now_fn=lambda: now).run()
+                self.assertEqual(notifier.calls, expected_calls)
+
+    def test_notifier_shows_a_desktop_popup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp)
+            log = bin_dir / "calls"
+            fake = bin_dir / "notify-send"
+            fake.write_text(f"#!/bin/sh\nprintf '%s|' \"$@\" >> {log}\n")
+            fake.chmod(0o755)
+            old_path = os.environ["PATH"]
+            os.environ["PATH"] = f"{bin_dir}:{old_path}"
+            try:
+                n = Notifier(NotificationConfig(desktop=True, events=["blocked"]))
+                self.assertTrue(n.send("blocked", "Needs you: app#4", "A or B?", url="https://x/4"))
+                self.assertFalse(n.send("pr_ready", "ignored", "not in events"))
+            finally:
+                os.environ["PATH"] = old_path
+            self.assertEqual(log.read_text(), "--app-name=Software factory|--urgency=normal|--|Needs you: app#4|A or B?\nhttps://x/4|")
 
     def test_lgtm_reactions_show_merged_or_refused(self) -> None:
         for name, rollup, expected in [
