@@ -471,7 +471,7 @@ class Dispatcher:
     ) -> tuple[list[str], int]:
         actions: list[str] = []
 
-        # 1a. Reconcile desynced or crashed factory:in-progress issues.
+        # 1a. Move finished in-progress issues to pr-open, and catch crashed workers.
         in_prog = self.gh.list_issues(repo.name, self.labels["in_progress"], state="open")
         for issue in sorted(in_prog, key=lambda i: int(i["number"])):
             num = int(issue["number"])
@@ -491,24 +491,28 @@ class Dispatcher:
                         add=[self.labels["pr_open"]],
                         remove=[self.labels["in_progress"]],
                     )
-                    self.gh.comment_issue(
-                        repo.name,
-                        num,
-                        f"{BOT_PREFIX} Reconciled label to `{self.labels['pr_open']}` (worker settled with open PR #{pr_num}).",
+                    # The dispatcher is the only owner of this transition; workers never swap the label.
+                    seen_before = any(
+                        ev.get("event") == "pr_opened"
+                        and ev.get("repo") == repo.name
+                        and ev.get("issue") == num
+                        and ev.get("pr") == pr_num
+                        for ev in self.telemetry.read_events()
                     )
-                    self.telemetry.record("auto_healed", repo=repo.name, issue=num, pr=pr_num, kind="label_desync")
-                    self.telemetry.record("pr_opened", repo=repo.name, issue=num, pr=pr_num)
+                    self.telemetry.record(
+                        "pr_updated" if seen_before else "pr_opened", repo=repo.name, issue=num, pr=pr_num
+                    )
                     self.notifier.send(
                         "pr_ready",
                         title=f"PR Ready: {repo.name}#{pr_num}",
-                        message=f"Issue #{num} is ready for review/LGTM (label auto-reconciled).",
+                        message=f"Issue #{num} is ready for review/LGTM.",
                         url=str(pr.get("url") or ""),
                         repo=repo.name,
                         issue=num,
                         pr=pr_num,
                     )
                     in_progress_count = max(0, in_progress_count - 1)
-                    actions.append(f"reconciled-pr-open {repo.name}#{num} (PR #{pr_num})")
+                    actions.append(f"pr-open {repo.name}#{num} (PR #{pr_num})")
                 continue
 
             # No open PR yet — detect crashed or silently stalled workers early.

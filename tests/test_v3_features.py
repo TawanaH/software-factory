@@ -281,9 +281,17 @@ class TestV3Features(unittest.TestCase):
                 },
             ]
 
-            d = Dispatcher(cfg, [repo], gh, drv, telemetry=TelemetryStore(state), now_fn=lambda: now)
+            tel = TelemetryStore(state)
+            d = Dispatcher(cfg, [repo], gh, drv, telemetry=tel, now_fn=lambda: now)
             actions = d.run()
-            self.assertTrue(any("reconciled-pr-open acme/app#1" in a for a in actions))
+            self.assertTrue(any("pr-open acme/app#1 (PR #10)" in a for a in actions))
+            events = [e["event"] for e in tel.read_events() if e.get("issue") == 1]
+            self.assertEqual(events.count("pr_opened"), 1)
+            self.assertNotIn("auto_healed", events)
+            # A later round on the same PR (after review feedback) is an update, not a new PR.
+            Dispatcher(cfg, [repo], gh, drv, telemetry=tel, now_fn=lambda: now).run()
+            events = [e["event"] for e in tel.read_events() if e.get("issue") == 1]
+            self.assertEqual((events.count("pr_opened"), events.count("pr_updated")), (1, 1))
             self.assertTrue(any("auto-heal-conflict acme/app#2" in a for a in actions))
             self.assertEqual(len(drv.launched), 1)
             self.assertEqual(drv.launched[0]["issue"], 2)

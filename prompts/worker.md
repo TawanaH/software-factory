@@ -84,8 +84,8 @@ If the PR is part of a `blocked_by` chain, include a `## Chain` table and update
 ## Ending A: PR Ready
 ```sh
 gh issue comment $ISSUE --repo $REPO --body "🏭 PR ready: <PR url>"
-gh issue edit $ISSUE --repo $REPO --remove-label factory:in-progress --add-label factory:pr-open
 ```
+Don't change the issue's labels: the dispatcher moves it to `factory:pr-open` once you settle and CI is green.
 Run any repo `cleanup_commands`. If inside T3 Code:
 1. Unwatch the PR.
 2. Archive any review threads you spawned for this issue (`t3_thread_list` with `titleContains: "factory review $REPO#$ISSUE"`, then `t3_thread_organize` with `action: "archive"` on exact matches).
@@ -112,7 +112,7 @@ When woken by the dispatcher with `PR` and unhandled author comment links:
      `gh pr comment $PR --repo $REPO --body "🏭 Fixed in <short hash>: <comment url>"`
 3. If no change is needed, reply in the same place starting with `🏭 ` explaining why.
 4. If unclear or risky, reply with your question and finish with **Ending B**.
-5. Re-run `factory preflight`, wait for CI (step 6), and finish with **Ending A**: comment `🏭 PR updated: <PR url>` on the issue **and** swap its label (`gh issue edit $ISSUE --repo $REPO --remove-label factory:in-progress --add-label factory:pr-open`) before unwatching/settling.
+5. Re-run `factory preflight`, wait for CI (step 6), and finish with **Ending A**, commenting `🏭 PR updated: <PR url>` on the issue.
 
 ## Stacked PR Rebase Mode
 When woken by the dispatcher with `OLD_BASE` and `START` after a parent PR was merged:
@@ -129,7 +129,7 @@ When woken by the dispatcher with `OLD_BASE` and `START` after a parent PR was m
 When woken by the dispatcher after merge conflicts, late CI failure, or `/rebase`:
 1. Fetch `origin/$START` and rebase cleanly (`git fetch origin "$START" && git rebase "origin/$START"`). If conflicts require a product/design decision, abort rebase (`git rebase --abort`) and finish with **Ending B**.
 2. If CI failed, inspect failing logs with `gh run view --log-failed`, fix the root cause (apply `question-the-assumption.md` if this is attempt #2), and add/update tests pinning the fix.
-3. Run `factory preflight`, push (`git push --force-with-lease origin factory/issue-$ISSUE` after rebase, or normal `git push`), wait for CI (step 6), and finish with **Ending A** (swapping `factory:in-progress` → `factory:pr-open`).
+3. Run `factory preflight`, push (`git push --force-with-lease origin factory/issue-$ISSUE` after rebase, or normal `git push`), wait for CI (step 6), and finish with **Ending A**.
 
 ## Split Mode (`/split`)
 When woken by the dispatcher via `/split`:
