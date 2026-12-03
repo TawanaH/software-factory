@@ -33,5 +33,5 @@ Produce clean, plain Markdown with these exact sections:
 
 ## T3 Code Thread Hygiene (if running inside T3 Code)
 After writing your Markdown report:
-1. Archive any completed `factory review ...` threads and any settled `factory <repo>#<N>` threads whose GitHub PR is already merged or closed (`t3_thread_list` with `allProjects: true`, then `t3_thread_organize` with `action: "archive"`).
-2. Archive this retro thread itself (`t3_thread_organize` with `action: "archive"`, omitting `threadId`) so completed daily retros do not clutter the sidebar.
+1. Archive any completed `factory review ...` threads, earlier `factory retro ...` threads, and any settled `factory <repo>#<N>` threads whose GitHub PR is already merged or closed (`t3_thread_list` with `allProjects: true`, then `t3_thread_organize` with `action: "archive"` and each exact `threadId`).
+2. Never archive or settle this retro thread: that ends the run before the report is returned. The next retro archives it.
