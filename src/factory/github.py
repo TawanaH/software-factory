@@ -371,7 +371,8 @@ class GitHubClient:
         self._run(["pr", "comment", str(pr_num), "--repo", repo, "--body", body])
 
     def edit_pr_base(self, repo: str, pr_num: int, base: str) -> None:
-        self._run(["pr", "edit", str(pr_num), "--repo", repo, "--base", base])
+        # REST, not `gh pr edit`: older gh queries classic Projects there, which GitHub now rejects.
+        self._run(["api", "-X", "PATCH", f"repos/{repo}/pulls/{pr_num}", "-f", f"base={base}", "--silent"])
 
     def merge_pr(self, repo: str, pr_num: int, method: str, head_sha: str) -> None:
         self._run(

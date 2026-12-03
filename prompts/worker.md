@@ -64,7 +64,7 @@ Closes #<ISSUE>
 ## Not done / Out of scope
 - <unrelated observations, or drop if none>
 ```
-If the PR is part of a `blocked_by` chain, include a `## Chain` table and update it on sibling open PRs.
+If the PR is part of a `blocked_by` chain, include a `## Chain` table and update it on sibling open PRs. Edit another PR's body with `gh api -X PATCH repos/$REPO/pulls/<N> -F body=@<file>`, because `gh pr edit` fails on older `gh` versions.
 
 ## 6. Wait for CI
 - First check whether this repo actually runs CI checks:

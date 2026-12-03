@@ -36,5 +36,13 @@ class TestPaginate(unittest.TestCase):
             FakeGh('{"message":"Not Found"}').list_issue_comments("o/r", 7)
 
 
+class TestEditPrBase(unittest.TestCase):
+    def test_retargets_through_rest_not_pr_edit(self) -> None:
+        gh = FakeGh("")
+        gh.edit_pr_base("o/r", 7, "dev")
+        self.assertEqual(gh.calls[0][:4], ["api", "-X", "PATCH", "repos/o/r/pulls/7"])
+        self.assertIn("base=dev", gh.calls[0])
+
+
 if __name__ == "__main__":
     unittest.main()
