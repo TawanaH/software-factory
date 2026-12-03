@@ -82,10 +82,7 @@ If the PR is part of a `blocked_by` chain, include a `## Chain` table and update
   - After **3 failed attempts**, stop with **Ending B**.
 
 ## Ending A: PR Ready
-```sh
-gh issue comment $ISSUE --repo $REPO --body "🏭 PR ready: <PR url>"
-```
-Don't change the issue's labels: the dispatcher moves it to `factory:pr-open` once you settle and CI is green.
+Don't comment on the issue or change its labels: the dispatcher moves it to `factory:pr-open` (the dashboard's PR ready column) once you settle and CI is green.
 Run any repo `cleanup_commands`. If inside T3 Code:
 1. Unwatch the PR.
 2. Archive any review threads you spawned for this issue (`t3_thread_list` with `titleContains: "factory review $REPO#$ISSUE"`, then `t3_thread_organize` with `action: "archive"` on exact matches).
@@ -116,7 +113,7 @@ When woken by the dispatcher with `PR` and unhandled author comment links:
    - General PR comment: `gh api -X POST repos/$REPO/issues/comments/<id>/reactions -f content=rocket`
    - Review summaries can't take reactions; the reply is enough.
 5. If unclear or risky, reply with your question and finish with **Ending B**.
-6. Re-run `factory preflight`, wait for CI as in the main flow's step 6, and finish with **Ending A**, commenting `🏭 PR updated: <PR url>` on the issue.
+6. Re-run `factory preflight`, wait for CI as in the main flow's step 6, and finish with **Ending A**.
 
 ## Stacked PR Rebase Mode
 When woken by the dispatcher with `OLD_BASE` and `START` after a parent PR was merged:
@@ -127,7 +124,7 @@ When woken by the dispatcher with `OLD_BASE` and `START` after a parent PR was m
    ```
    (If `origin/$OLD_BASE` was already deleted, identify the fork commit cleanly and rebase onto `origin/$START`.)
 2. Resolve any conflicts minimally. If conflicts require a product/design decision, abort rebase and finish with **Ending B**.
-3. Run `factory preflight`, push with `git push --force-with-lease origin factory/issue-$ISSUE`, wait for CI (step 6), and finish with **Ending A** (commenting `🏭 Rebased onto \`$START\` after parent merge: <PR url>`).
+3. Run `factory preflight`, push with `git push --force-with-lease origin factory/issue-$ISSUE`, wait for CI (step 6), and finish with **Ending A**.
 
 ## Conflict & CI-Heal Mode
 When woken by the dispatcher after merge conflicts, late CI failure, or `/rebase`:
