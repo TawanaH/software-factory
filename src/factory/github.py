@@ -165,6 +165,22 @@ class GitHubClient:
             return None
         return json.loads(text)
 
+    def _paginate(self, path: str) -> list[dict[str, Any]]:
+        """GET every page of a REST list. Without --slurp (gh >= 2.48), pages arrive as concatenated arrays."""
+        text = self._run(["api", "--paginate", path]).stdout
+        decoder = json.JSONDecoder()
+        out: list[dict[str, Any]] = []
+        pos = 0
+        while True:
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+            if pos == len(text):
+                return out
+            page, pos = decoder.raw_decode(text, pos)
+            if not isinstance(page, list):
+                raise ValueError(f"gh api {path} returned {type(page).__name__}, expected a list")
+            out.extend(x for x in page if isinstance(x, dict))
+
     def get_owner(self) -> str:
         res = self._run(["api", "user", "--jq", ".login"])
         return res.stdout.strip()
@@ -244,22 +260,10 @@ class GitHubClient:
         return self._json(["api", f"repos/{repo}/issues/{issue_num}"]) or {}
 
     def list_issue_comments(self, repo: str, issue_num: int) -> list[dict[str, Any]]:
-        raw = (
-            self._json(
-                ["api", "--paginate", "--slurp", f"repos/{repo}/issues/{issue_num}/comments"]
-            )
-            or []
-        )
-        return _flatten_slurp(raw)
+        return self._paginate(f"repos/{repo}/issues/{issue_num}/comments")
 
     def list_issue_timeline(self, repo: str, issue_num: int) -> list[dict[str, Any]]:
-        raw = (
-            self._json(
-                ["api", "--paginate", "--slurp", f"repos/{repo}/issues/{issue_num}/timeline"]
-            )
-            or []
-        )
-        return _flatten_slurp(raw)
+        return self._paginate(f"repos/{repo}/issues/{issue_num}/timeline")
 
     def list_blocked_by(self, repo: str, issue_num: int) -> list[dict[str, Any]]:
         res = self._run(
@@ -355,25 +359,13 @@ class GitHubClient:
         )
 
     def list_pr_review_comments(self, repo: str, pr_num: int) -> list[dict[str, Any]]:
-        raw = (
-            self._json(["api", "--paginate", "--slurp", f"repos/{repo}/pulls/{pr_num}/comments"])
-            or []
-        )
-        return _flatten_slurp(raw)
+        return self._paginate(f"repos/{repo}/pulls/{pr_num}/comments")
 
     def list_pr_reviews(self, repo: str, pr_num: int) -> list[dict[str, Any]]:
-        raw = (
-            self._json(["api", "--paginate", "--slurp", f"repos/{repo}/pulls/{pr_num}/reviews"])
-            or []
-        )
-        return _flatten_slurp(raw)
+        return self._paginate(f"repos/{repo}/pulls/{pr_num}/reviews")
 
     def list_pr_issue_comments(self, repo: str, pr_num: int) -> list[dict[str, Any]]:
-        raw = (
-            self._json(["api", "--paginate", "--slurp", f"repos/{repo}/issues/{pr_num}/comments"])
-            or []
-        )
-        return _flatten_slurp(raw)
+        return self._paginate(f"repos/{repo}/issues/{pr_num}/comments")
 
     def comment_pr(self, repo: str, pr_num: int, body: str) -> None:
         self._run(["pr", "comment", str(pr_num), "--repo", repo, "--body", body])
@@ -417,14 +409,3 @@ class GitHubClient:
             ]
         )
 
-
-def _flatten_slurp(raw: Any) -> list[dict[str, Any]]:
-    if not isinstance(raw, list):
-        return []
-    out: list[dict[str, Any]] = []
-    for item in raw:
-        if isinstance(item, list):
-            out.extend(x for x in item if isinstance(x, dict))
-        elif isinstance(item, dict):
-            out.append(item)
-    return out
