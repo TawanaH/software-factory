@@ -486,11 +486,11 @@ class TestV3Features(unittest.TestCase):
                 {"number": 1, "body": "", "labels": [{"name": "factory:blocked"}]},
             ]
             gh.issue_comments[("acme/app", 1)] = [
-                {"id": 20, "user": {"login": "tawana"}, "body": "🏭 Question?"},
-                {"id": 21, "user": {"login": "tawana"}, "body": "Answer"},
+                {"id": 20, "user": {"login": "tawana"}, "body": "🏭 Question?", "created_at": "2026-12-01T12:00:00Z"},
+                {"id": 21, "user": {"login": "tawana"}, "body": "Answer", "created_at": "2026-12-01T12:05:00Z"},
             ]
             Dispatcher(FactoryConfig(), [repo], gh, drv, telemetry=tel).run()
-            prompts = [w["prompt"] for w in drv.launched + drv.sent if "replied on the issue" in w["prompt"]]
+            prompts = [w["prompt"] for w in drv.launched + drv.sent if "replied to your question" in w["prompt"]]
             self.assertEqual(len(prompts), 1)
             self.assertIn("https://github.com/acme/app/pull/10#discussion_r7", prompts[0])
 
@@ -504,8 +504,8 @@ class TestV3Features(unittest.TestCase):
                 {"number": 2, "body": "", "labels": [{"name": "factory:blocked"}]},
             ]
             gh.issue_comments[("acme/app", 2)] = [
-                {"id": 1, "user": {"login": "tawana"}, "body": "🏭 Question: A or B?"},
-                {"id": 2, "user": {"login": "tawana"}, "body": "B"},
+                {"id": 1, "user": {"login": "tawana"}, "body": "🏭 Question: A or B?", "created_at": "2026-12-01T12:00:00Z"},
+                {"id": 2, "user": {"login": "tawana"}, "body": "B", "created_at": "2026-12-01T12:05:00Z"},
             ]
             tel = TelemetryStore(state)
             actions = Dispatcher(FactoryConfig(), [repo], gh, drv, telemetry=tel).run()
@@ -513,6 +513,70 @@ class TestV3Features(unittest.TestCase):
             self.assertEqual(gh.reactions_on("comment", 2), ["eyes"])
             actions = Dispatcher(FactoryConfig(), [repo], gh, drv, telemetry=tel).run()
             self.assertFalse(any(a.startswith("unblocked") for a in actions))
+
+    def test_answer_on_the_pr_unblocks_a_blocked_issue(self) -> None:
+        for where in ("conversation", "inline"):
+            with self.subTest(where), tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp)
+                repo, gh, drv = self._feedback_fixture(state)
+                gh.issues_by_repo_label[("acme/app", "factory:pr-open")] = []
+                gh.issues_by_repo_label[("acme/app", "factory:blocked")] = [
+                    {"number": 1, "body": "", "labels": [{"name": "factory:blocked"}]},
+                ]
+                if where == "conversation":
+                    gh.pr_issue_comments[("acme/app", 10)] = [
+                        {"id": 30, "user": {"login": "tawana"}, "body": "🏭 Editable schema or fixed? I'd go editable.", "created_at": "2026-12-01T12:00:00Z"},
+                        {"id": 31, "user": {"login": "tawana"}, "body": "Editable", "created_at": "2026-12-01T12:05:00Z", "html_url": "https://github.com/acme/app/pull/10#issuecomment-31"},
+                    ]
+                    gh.pr_review_comments[("acme/app", 10)] = []
+                    kind, answer_id, url = "comment", 31, "#issuecomment-31"
+                else:
+                    gh.pr_issue_comments[("acme/app", 10)] = []
+                    gh.pr_review_comments[("acme/app", 10)] = [
+                        {"id": 40, "user": {"login": "tawana"}, "body": "Why this default?", "created_at": "2026-12-01T11:50:00Z"},
+                        {"id": 41, "in_reply_to_id": 40, "user": {"login": "tawana"}, "body": "🏭 Should it be 5 or 10?", "created_at": "2026-12-01T12:00:00Z"},
+                        {"id": 42, "in_reply_to_id": 40, "user": {"login": "tawana"}, "body": "10", "created_at": "2026-12-01T12:05:00Z", "html_url": "https://github.com/acme/app/pull/10#discussion_r42"},
+                    ]
+                    kind, answer_id, url = "review_comment", 42, "#discussion_r42"
+                tel = TelemetryStore(state)
+                actions = Dispatcher(FactoryConfig(), [repo], gh, drv, telemetry=tel).run()
+                self.assertTrue(any(a.startswith("unblocked acme/app#1") for a in actions))
+                self.assertEqual(gh.reactions_on(kind, answer_id), ["eyes"])
+                prompts = [w["prompt"] for w in drv.launched + drv.sent if "replied to your question" in w["prompt"]]
+                self.assertIn(url, prompts[0])
+                actions = Dispatcher(FactoryConfig(), [repo], gh, drv, telemetry=tel).run()
+                self.assertFalse(any(a.startswith("unblocked") for a in actions))
+
+    def test_only_replies_after_the_question_unblock(self) -> None:
+        cases = [
+            ("comment before the question", {"pr_comment": ("Rename x", "2026-12-01T11:00:00Z")}, False),
+            ("lgtm after the question", {"issue_comment": ("LGTM", "2026-12-01T12:05:00Z")}, True),
+            ("review summary after the question", {"review": ("Go with B", "2026-12-01T12:05:00Z")}, True),
+        ]
+        for name, extra, should_unblock in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp)
+                repo, gh, drv = self._feedback_fixture(state)
+                gh.issues_by_repo_label[("acme/app", "factory:pr-open")] = []
+                gh.issues_by_repo_label[("acme/app", "factory:blocked")] = [
+                    {"number": 1, "body": "", "labels": [{"name": "factory:blocked"}]},
+                ]
+                gh.pr_review_comments[("acme/app", 10)] = []
+                gh.pr_issue_comments[("acme/app", 10)] = []
+                gh.issue_comments[("acme/app", 1)] = [
+                    {"id": 50, "user": {"login": "tawana"}, "body": "🏭 A or B? I'd pick B.", "created_at": "2026-12-01T12:00:00Z"},
+                ]
+                if "pr_comment" in extra:
+                    body, ts = extra["pr_comment"]
+                    gh.pr_issue_comments[("acme/app", 10)] = [{"id": 51, "user": {"login": "tawana"}, "body": body, "created_at": ts}]
+                if "issue_comment" in extra:
+                    body, ts = extra["issue_comment"]
+                    gh.issue_comments[("acme/app", 1)].append({"id": 52, "user": {"login": "tawana"}, "body": body, "created_at": ts})
+                if "review" in extra:
+                    body, ts = extra["review"]
+                    gh.pr_reviews[("acme/app", 10)] = [{"id": 53, "user": {"login": "tawana"}, "body": body, "submitted_at": ts}]
+                actions = Dispatcher(FactoryConfig(), [repo], gh, drv, telemetry=TelemetryStore(state)).run()
+                self.assertEqual(any(a.startswith("unblocked acme/app#1") for a in actions), should_unblock)
 
     def test_lgtm_reactions_show_merged_or_refused(self) -> None:
         for name, rollup, expected in [

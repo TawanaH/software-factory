@@ -1306,15 +1306,19 @@ class Dispatcher:
             if repo.allowed_authors and issue_author not in trusted:
                 continue
             num = int(issue["number"])
-            answers = [
-                {"url": str(c.get("html_url") or ""), "kind": "comment", "id": int(c.get("id", 0))}
-                for c in self._owner_replies_after_bot(self.gh.list_issue_comments(repo.name, num), trusted)
-                if not self._already_routed(repo.name, "comment", c)
-            ]
+            try:
+                answers, pr = self._unrouted_answers(repo.name, num, trusted)
+            except Exception as exc:  # noqa: BLE001 - one unreadable issue must not stall the others
+                print(f"warning: skipping unblock check for {repo.name}#{num}: {exc}", file=sys.stderr)
+                continue
             if not answers:
                 continue
 
-            start_branch = self._resolve_start_for_existing(repo, issue)
+            start_branch = (
+                str(pr.get("baseRefName") or repo.base_branch)
+                if pr is not None
+                else self._resolve_start_branch(repo, issue, notify_missing=False)
+            )
             if not start_branch:
                 continue
 
@@ -1325,10 +1329,13 @@ class Dispatcher:
                 add=[self.labels["in_progress"]],
                 remove=[self.labels["blocked"]],
             )
+            answer_links = "\n".join(f"- {a['url']}" for a in answers)
             msg = (
-                f"The author replied on the issue. Read the new comments and carry on "
-                f"following {self.factory_dir}/prompts/worker.md from where you stopped.\n"
-                f"REPO={repo.name} ISSUE={num} START={start_branch} FACTORY={self.factory_dir}"
+                f"The author replied to your question. Read their reply and carry on "
+                f"following {self.factory_dir}/prompts/worker.md from where you stopped. If the reply "
+                f"includes review feedback, handle it as the Review Feedback section describes.\n"
+                f"REPO={repo.name} ISSUE={num} START={start_branch} FACTORY={self.factory_dir}\n"
+                f"Reply:\n{answer_links}"
                 + self._open_feedback_note(repo.name, num)
             )
             try:
@@ -1347,6 +1354,43 @@ class Dispatcher:
             actions.append(f"unblocked {repo.name}#{num} -> {ref}")
 
         return actions, in_progress_count
+
+    def _unrouted_answers(
+        self, repo_name: str, issue_num: int, trusted: set[str]
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        """Owner replies posted after the factory's latest 🏭 comment (its question), wherever they are:
+        issue comments, PR conversation, inline comments or review bodies. Returns (answers, open PR)."""
+        items: list[tuple[str, dict[str, Any], str]] = [
+            ("comment", c, str(c.get("created_at") or "")) for c in self.gh.list_issue_comments(repo_name, issue_num)
+        ]
+        open_prs = self.gh.list_prs(repo_name, state="open", head=branch_for_issue(issue_num))
+        pr = open_prs[0] if open_prs else None
+        if pr is not None:
+            pr_num = int(pr["number"])
+            items += [("comment", c, str(c.get("created_at") or "")) for c in self.gh.list_pr_issue_comments(repo_name, pr_num)]
+            items += [
+                ("review_comment", c, str(c.get("created_at") or ""))
+                for c in self.gh.list_pr_review_comments(repo_name, pr_num)
+            ]
+            items += [("review", r, str(r.get("submitted_at") or "")) for r in self.gh.list_pr_reviews(repo_name, pr_num)]
+        dated = [(kind, c, parse_iso(ts)) for kind, c, ts in items if ts]
+        bot_times = [ts for _, c, ts in dated if is_bot_comment(c.get("body"))]
+        question_at = max(bot_times) if bot_times else None
+        answers = []
+        for kind, c, ts in sorted(dated, key=lambda x: x[2]):
+            body = (c.get("body") or "").strip()
+            if (
+                (question_at is not None and ts <= question_at)
+                or not body
+                or (((c.get("user") or {}).get("login")) or "") not in trusted
+                or is_bot_comment(body)
+                or parse_slash_command(body) is not None
+                or self._already_routed(repo_name, kind, c)
+            ):
+                continue
+            url = str(c.get("html_url") or f"{kind}:{c.get('id')}")
+            answers.append({"url": url, "kind": kind, "id": int(c.get("id", 0))})
+        return answers, pr
 
     def _open_feedback_note(self, repo_name: str, issue_num: int) -> str:
         """Links from the issue's last feedback round if that round never finished, so a resumed worker sees them."""

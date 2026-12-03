@@ -291,8 +291,8 @@ class TestDispatcher(unittest.TestCase):
             ]
             gh.issues_by_label["factory:blocked"] = [{"number": 41, "body": "", "labels": [{"name": "factory:blocked"}]}]
             gh.issue_comments[41] = [
-                {"id": 10, "user": {"login": "tawana"}, "body": "🏭 Should we use SQLite?"},
-                {"id": 11, "user": {"login": "tawana"}, "body": "Yes, use SQLite."},
+                {"id": 10, "user": {"login": "tawana"}, "body": "🏭 Should we use SQLite?", "created_at": "2026-12-01T10:00:00Z"},
+                {"id": 11, "user": {"login": "tawana"}, "body": "Yes, use SQLite.", "created_at": "2026-12-01T10:05:00Z"},
             ]
 
             d.run()

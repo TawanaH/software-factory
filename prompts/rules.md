@@ -38,7 +38,7 @@ Never guess on high-stakes decisions. Stop and ask when:
 - The work needs secrets, credentials, production access, or a destructive migration on shared data.
 - Tests cannot run locally, or CI fails for a reason outside your change after 1 retry.
 
-To ask: push WIP commits, comment on the issue with `🏭`, one crisp question, concrete options, and your recommendation, swap label to `factory:blocked`, and stop.
+To ask: push WIP commits, then comment with `🏭`, one crisp question, concrete options, and your recommendation, on the PR if one is open, otherwise on the issue. Swap the label to `factory:blocked` and stop. The author's reply on either the issue or the PR resumes you.
 
 ## Git, PRs & Chains
 - Work on `factory/issue-<N>` branched from `START`. Make small, clear commits.

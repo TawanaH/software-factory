@@ -94,7 +94,7 @@ Run any repo `cleanup_commands`. If inside T3 Code:
 End with: `DONE <PR url>`.
 
 ## Ending B: Blocked
-Push any WIP commits so a resumed run starts from your latest work. Comment on the issue starting with `🏭 ` containing one specific question, options, and your recommendation:
+Push any WIP commits so a resumed run starts from your latest work. Ask one specific question, with options and your recommendation, in a comment starting with `🏭 `. Ask on the PR if one is open, since that's where the author is reading, otherwise on the issue. The author can answer in either place:
 ```sh
 gh issue edit $ISSUE --repo $REPO --remove-label factory:in-progress --add-label factory:blocked
 ```
