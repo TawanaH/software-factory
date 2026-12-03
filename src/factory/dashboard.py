@@ -293,7 +293,7 @@ def collect_live_state(
     return {
         "generated_at": utc_now_iso(),
         "version": __version__,
-        "host": socket.gethostname(),
+        "host": config.dashboard.host_label or socket.gethostname(),
         "driver": config.driver,
         "max_workers": config.max_workers,
         "active_workers": total_in_progress,

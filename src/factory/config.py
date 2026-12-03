@@ -111,6 +111,7 @@ class DashboardConfig:
     bind: str = "127.0.0.1"  # "127.0.0.1", "tailscale", or explicit host/IP
     port: int = 8765
     poll_seconds: int = 15
+    host_label: str = ""
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "DashboardConfig":
@@ -121,6 +122,7 @@ class DashboardConfig:
             bind=str(data.get("bind") or "127.0.0.1").strip(),
             port=int(data.get("port", 8765)),
             poll_seconds=max(5, int(data.get("poll_seconds", 15))),
+            host_label=str(data.get("host_label") or "").strip(),
         )
 
 
