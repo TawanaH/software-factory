@@ -20,6 +20,7 @@ from .config import FactoryConfig, factory_root, state_home
 MAC_WATCH_LABEL = "dev.software-factory.watch"
 MAC_RETRO_LABEL = "dev.software-factory.retro"
 MAC_DASHBOARD_LABEL = "dev.software-factory.dashboard"
+MAC_UPDATE_LABEL = "dev.software-factory.update"
 
 
 def default_path_env() -> str:
@@ -81,6 +82,25 @@ def render_systemd_units(
             "[Install]\n"
             "WantedBy=timers.target\n"
         )
+    if config.self_update.enabled:
+        units["software-factory-update.service"] = (
+            "[Unit]\n"
+            "Description=Software factory self-update: pull the tested latest code\n\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            f"Environment=PATH={path_env}\n"
+            f"ExecStart={factory_bin} self-update\n"
+            "TimeoutStartSec=1800\n"
+        )
+        units["software-factory-update.timer"] = (
+            "[Unit]\n"
+            "Description=Run software factory self-update periodically\n\n"
+            "[Timer]\n"
+            "OnBootSec=5min\n"
+            f"OnUnitActiveSec={config.self_update.interval_minutes}min\n\n"
+            "[Install]\n"
+            "WantedBy=timers.target\n"
+        )
     if config.dashboard.enabled:
         units["software-factory-dashboard.service"] = (
             "[Unit]\n"
@@ -130,6 +150,16 @@ def render_launchd_plists(
             "StandardErrorPath": str(log_dir / "retro.stderr.log"),
         }
         plists[f"{MAC_RETRO_LABEL}.plist"] = plistlib.dumps(retro_plist)
+    if config.self_update.enabled:
+        update_plist = {
+            "Label": MAC_UPDATE_LABEL,
+            "ProgramArguments": [str(factory_bin), "self-update"],
+            "StartInterval": config.self_update.interval_minutes * 60,
+            "EnvironmentVariables": env,
+            "StandardOutPath": str(log_dir / "update.stdout.log"),
+            "StandardErrorPath": str(log_dir / "update.stderr.log"),
+        }
+        plists[f"{MAC_UPDATE_LABEL}.plist"] = plistlib.dumps(update_plist)
     if config.dashboard.enabled:
         dash_plist = {
             "Label": MAC_DASHBOARD_LABEL,
@@ -186,6 +216,21 @@ def install_schedule(
                 check=True,
             )
             logs.append("enabled software-factory-retro.timer")
+        if config.self_update.enabled:
+            subprocess.run(
+                ["systemctl", "--user", "enable", "--now", "software-factory-update.timer"],
+                check=True,
+            )
+            logs.append("enabled software-factory-update.timer")
+        else:
+            subprocess.run(
+                ["systemctl", "--user", "disable", "--now", "software-factory-update.timer"],
+                capture_output=True,
+                check=False,
+            )
+            for name in ("software-factory-update.service", "software-factory-update.timer"):
+                (dest / name).unlink(missing_ok=True)
+            logs.append("disabled software-factory-update.timer")
         if config.dashboard.enabled:
             subprocess.run(
                 ["systemctl", "--user", "enable", "--now", "software-factory-dashboard.service"],
@@ -209,10 +254,20 @@ def install_schedule(
         dest.mkdir(parents=True, exist_ok=True)
         log_dir.mkdir(parents=True, exist_ok=True)
         uid = str(os.getuid())
+        if not config.self_update.enabled:
+            subprocess.run(
+                ["launchctl", "bootout", f"gui/{uid}/{MAC_UPDATE_LABEL}"], capture_output=True, check=False
+            )
+            (dest / f"{MAC_UPDATE_LABEL}.plist").unlink(missing_ok=True)
+        # launchd sets XPC_SERVICE_NAME to the job's label; booting out our own job would kill this run.
+        running_in = os.environ.get("XPC_SERVICE_NAME", "")
         for name, data in plists.items():
             plist_path = dest / name
             plist_path.write_bytes(data)
             label = name.removesuffix(".plist")
+            if label == running_in:
+                logs.append(f"wrote {plist_path} (reloads on next login)")
+                continue
             subprocess.run(
                 ["launchctl", "bootout", f"gui/{uid}/{label}"],
                 capture_output=True,
@@ -243,6 +298,7 @@ def uninstall_schedule(os_name: str | None = None) -> list[str]:
         for unit in (
             "software-factory-watch.timer",
             "software-factory-retro.timer",
+            "software-factory-update.timer",
             "software-factory-dashboard.service",
         ):
             subprocess.run(["systemctl", "--user", "disable", "--now", unit], check=False)
@@ -251,6 +307,8 @@ def uninstall_schedule(os_name: str | None = None) -> list[str]:
             "software-factory-watch.timer",
             "software-factory-retro.service",
             "software-factory-retro.timer",
+            "software-factory-update.service",
+            "software-factory-update.timer",
             "software-factory-dashboard.service",
         ):
             p = dest / name
@@ -263,7 +321,7 @@ def uninstall_schedule(os_name: str | None = None) -> list[str]:
     if system == "darwin":
         dest = Path.home() / "Library" / "LaunchAgents"
         uid = str(os.getuid())
-        for label in (MAC_WATCH_LABEL, MAC_RETRO_LABEL, MAC_DASHBOARD_LABEL):
+        for label in (MAC_WATCH_LABEL, MAC_RETRO_LABEL, MAC_UPDATE_LABEL, MAC_DASHBOARD_LABEL):
             plist_path = dest / f"{label}.plist"
             subprocess.run(
                 ["launchctl", "bootout", f"gui/{uid}/{label}"],
