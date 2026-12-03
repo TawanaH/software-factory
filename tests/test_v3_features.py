@@ -116,9 +116,35 @@ class MultiRepoMockGH:
         self.label_edits: list[tuple[str, int, list[str], list[str]]] = []
         self.closed_issues: list[tuple[str, int]] = []
         self.labels_ensured: list[tuple[str, str]] = []
+        self.reactions: list[tuple[str, str, int, str, str]] = []  # repo, kind, id, content, user
 
     def get_owner(self) -> str:
         return self.owner
+
+    def _comment_store(self, kind: str) -> list[dict[str, Any]]:
+        stores = (
+            [self.pr_review_comments]
+            if kind == "review_comment"
+            else [self.issue_comments, self.pr_issue_comments]
+        )
+        return [c for store in stores for comments in store.values() for c in comments]
+
+    def add_reaction(self, repo: str, kind: str, target_id: int, content: str) -> None:
+        # Like GitHub: one reaction per user and content, reflected in the comment's summary counts.
+        if (repo, kind, target_id, content, self.owner) in self.reactions:
+            return
+        self.reactions.append((repo, kind, target_id, content, self.owner))
+        if kind != "issue":
+            for c in self._comment_store(kind):
+                if int(c.get("id", 0)) == target_id:
+                    summary = c.setdefault("reactions", {})
+                    summary[content] = int(summary.get(content, 0)) + 1
+
+    def has_reaction(self, repo: str, kind: str, target_id: int, content: str, login: str) -> bool:
+        return (repo, kind, target_id, content, login) in self.reactions
+
+    def reactions_on(self, kind: str, target_id: int) -> list[str]:
+        return [r[3] for r in self.reactions if r[1] == kind and r[2] == target_id]
 
     def get_repo_info(self, repo: str) -> dict[str, Any]:
         return {"default_branch": "main"}
@@ -400,6 +426,96 @@ class TestV3Features(unittest.TestCase):
                 Dispatcher(FactoryConfig(), [repo], gh, MultiRepoMockDriver(state), telemetry=tel).run()
                 merged = ("acme/app", 10, "squash", "sha1") in gh.merged
                 self.assertEqual(merged, should_merge)
+
+    def _feedback_fixture(self, state: Path) -> tuple[RepoConfig, MultiRepoMockGH, MultiRepoMockDriver]:
+        repo = RepoConfig(name="acme/app", file_path=state / "app.md")
+        gh = MultiRepoMockGH()
+        drv = MultiRepoMockDriver(state)
+        gh.issues_by_repo_label[("acme/app", "factory:pr-open")] = [
+            {"number": 1, "labels": [{"name": "factory:pr-open"}]},
+        ]
+        gh.prs_by_repo["acme/app"] = [
+            {
+                "number": 10,
+                "state": "OPEN",
+                "headRefName": "factory/issue-1",
+                "baseRefName": "main",
+                "mergeable": "MERGEABLE",
+                "statusCheckRollup": [{"conclusion": "SUCCESS", "status": "COMPLETED"}],
+                "commits": [{"oid": "sha1", "committedDate": "2026-12-01T11:00:00Z"}],
+            }
+        ]
+        gh.pr_issue_comments[("acme/app", 10)] = [
+            {"id": 5, "user": {"login": "tawana"}, "body": "Rename x to y", "created_at": "2026-12-01T11:30:00Z",
+             "html_url": "https://github.com/acme/app/pull/10#issuecomment-5"},
+        ]
+        gh.pr_review_comments[("acme/app", 10)] = [
+            {"id": 7, "user": {"login": "tawana"}, "body": "Inline nit", "created_at": "2026-12-01T11:31:00Z",
+             "html_url": "https://github.com/acme/app/pull/10#discussion_r7"},
+        ]
+        return repo, gh, drv
+
+    def test_feedback_comments_get_eyes_and_are_routed_only_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            repo, gh, drv = self._feedback_fixture(state)
+            tel = TelemetryStore(state)
+            actions = Dispatcher(FactoryConfig(), [repo], gh, drv, telemetry=tel).run()
+            self.assertTrue(any(a.startswith("feedback acme/app#1") for a in actions))
+            self.assertEqual(gh.reactions_on("comment", 5), ["eyes"])
+            self.assertEqual(gh.reactions_on("review_comment", 7), ["eyes"])
+            # The worker finished without a reply that links the comments (Raven #118's double wake).
+            actions = Dispatcher(FactoryConfig(), [repo], gh, drv, telemetry=tel).run()
+            self.assertFalse(any(a.startswith("feedback") for a in actions))
+
+    def test_unblock_answer_gets_eyes_and_wakes_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            repo = RepoConfig(name="acme/app", file_path=state / "app.md")
+            gh = MultiRepoMockGH()
+            drv = MultiRepoMockDriver(state)
+            gh.issues_by_repo_label[("acme/app", "factory:blocked")] = [
+                {"number": 2, "body": "", "labels": [{"name": "factory:blocked"}]},
+            ]
+            gh.issue_comments[("acme/app", 2)] = [
+                {"id": 1, "user": {"login": "tawana"}, "body": "🏭 Question: A or B?"},
+                {"id": 2, "user": {"login": "tawana"}, "body": "B"},
+            ]
+            tel = TelemetryStore(state)
+            actions = Dispatcher(FactoryConfig(), [repo], gh, drv, telemetry=tel).run()
+            self.assertTrue(any(a.startswith("unblocked acme/app#2") for a in actions))
+            self.assertEqual(gh.reactions_on("comment", 2), ["eyes"])
+            actions = Dispatcher(FactoryConfig(), [repo], gh, drv, telemetry=tel).run()
+            self.assertFalse(any(a.startswith("unblocked") for a in actions))
+
+    def test_lgtm_reactions_show_merged_or_refused(self) -> None:
+        for name, rollup, expected in [
+            ("merged", [{"conclusion": "SUCCESS", "status": "COMPLETED"}], "rocket"),
+            ("ci failed", [{"conclusion": "FAILURE", "status": "COMPLETED"}], "confused"),
+            ("ci running", [{"status": "IN_PROGRESS"}], "eyes"),
+        ]:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp)
+                repo, gh, drv = self._feedback_fixture(state)
+                gh.prs_by_repo["acme/app"][0]["statusCheckRollup"] = rollup
+                gh.pr_issue_comments[("acme/app", 10)] = [
+                    {"id": 9, "user": {"login": "tawana"}, "body": "LGTM", "created_at": "2026-12-01T11:30:00Z"},
+                ]
+                gh.pr_review_comments[("acme/app", 10)] = []
+                now = datetime(2026, 12, 1, 11, 40, 0, tzinfo=timezone.utc)
+                Dispatcher(FactoryConfig(), [repo], gh, drv, telemetry=TelemetryStore(state), now_fn=lambda: now).run()
+                self.assertEqual(gh.reactions_on("comment", 9), [expected])
+
+    def test_claimed_issue_gets_eyes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            repo = RepoConfig(name="acme/app", file_path=state / "app.md")
+            gh = MultiRepoMockGH()
+            gh.issues_by_repo_label[("acme/app", "factory")] = [
+                {"number": 3, "body": "", "labels": [{"name": "factory"}]},
+            ]
+            Dispatcher(FactoryConfig(), [repo], gh, MultiRepoMockDriver(state), telemetry=TelemetryStore(state)).run()
+            self.assertEqual(gh.reactions_on("issue", 3), ["eyes"])
 
     def test_fair_share_round_robin_and_urgent_lane(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
