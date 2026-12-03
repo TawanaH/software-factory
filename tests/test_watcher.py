@@ -11,6 +11,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from factory.config import FactoryConfig, RepoConfig  # noqa: E402
+from factory.drivers import WorkerStatus  # noqa: E402
 from factory.watcher import SWEEP_INTERVAL_SECONDS, Watcher  # noqa: E402
 
 
@@ -19,9 +20,13 @@ class FakeDriver:
 
     def __init__(self, ok: bool = True) -> None:
         self.ok = ok
+        self.workers: list[WorkerStatus] = []
 
     def is_available(self) -> tuple[bool, str]:
         return (self.ok, "ready" if self.ok else "closed")
+
+    def list_workers(self, repo: RepoConfig) -> list[WorkerStatus]:
+        return list(self.workers)
 
 
 class FakeGH:
@@ -117,6 +122,35 @@ class TestWatcher(unittest.TestCase):
             gh.snapshot = make_snapshot("factory:pr-open", "t5", "t5")
             res = w.run()
             self.assertFalse(res.dispatched)
+
+    def test_worker_settle_wakes_dispatch_without_github_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            repo = RepoConfig(name="acme/widgets", file_path=state / "widgets.md")
+            gh = FakeGH()
+            driver = FakeDriver(ok=True)
+            wakes = [0]
+
+            def dispatch() -> list[str]:
+                wakes[0] += 1
+                return ["ok"]
+
+            w = Watcher(FactoryConfig(), [repo], gh, driver, dispatch, state_dir=state, now_fn=lambda: 1000.0)
+            title = "factory acme/widgets#5"
+            gh.snapshot = make_snapshot("factory:in-progress", "t1", "t1", rollup="PENDING")
+            driver.workers = [WorkerStatus(ref="r", title=title, state="running")]
+            self.assertTrue(w.run().dispatched)
+            self.assertFalse(w.run().dispatched)
+
+            # The worker settles; GitHub is unchanged, but the issue is now ready to move.
+            driver.workers = [WorkerStatus(ref="r", title=title, state="settled")]
+            self.assertTrue(w.run().dispatched)
+            self.assertFalse(w.run().dispatched)
+
+            # CI going green after the settle wakes again.
+            gh.snapshot = make_snapshot("factory:in-progress", "t1", "t1", rollup="SUCCESS")
+            self.assertTrue(w.run().dispatched)
+            self.assertEqual(wakes[0], 3)
 
     def test_retries_cap_and_reset(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
