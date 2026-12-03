@@ -64,6 +64,12 @@
       "auto_merged"
     ]
   },
+  "self_update": {
+    "enabled": true,
+    "interval_minutes": 15,
+    "branch": "main",
+    "gh_user": ""
+  },
   "labels": {
     "queue": "factory",
     "in_progress": "factory:in-progress",

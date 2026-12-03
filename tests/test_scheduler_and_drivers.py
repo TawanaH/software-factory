@@ -26,11 +26,15 @@ class TestSchedulerAndDrivers(unittest.TestCase):
         self.assertIn("software-factory-retro.service", units)
         self.assertIn("software-factory-retro.timer", units)
         self.assertIn("ExecStart=/opt/software-factory/bin/factory watch", units["software-factory-watch.service"])
+        self.assertIn("ExecStart=/opt/software-factory/bin/factory self-update", units["software-factory-update.service"])
+        self.assertIn("OnUnitActiveSec=15min", units["software-factory-update.timer"])
 
     def test_render_launchd_plists(self) -> None:
         cfg = FactoryConfig()
         plists = render_launchd_plists(Path("/opt/software-factory/bin/factory"), cfg, Path("/tmp/logs"))
-        self.assertEqual(len(plists), 3)
+        self.assertEqual(len(plists), 4)
+        update = plistlib.loads(plists["dev.software-factory.update.plist"])
+        self.assertEqual(update["StartInterval"], 900)
         watch = plistlib.loads(plists["dev.software-factory.watch.plist"])
         self.assertEqual(watch["StartInterval"], 60)
         self.assertEqual(watch["ProgramArguments"], ["/opt/software-factory/bin/factory", "watch"])

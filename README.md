@@ -49,6 +49,7 @@ GitHub Issues & PRs
 - **Quota-smart model tiering:** Defaults to `worker` (e.g., Sonnet), upgrades to `worker_complex` (e.g., Opus) on `factory:complex`, `/escalate`, or automatic retry escalation, and offloads review/retro/drafting to a cheaper or second-provider model.
 - **Live Mission Control UI:** Runs automatically alongside the factory (`systemd` / `launchd`), binding to `127.0.0.1` or `tailscale` (tailnet-only). On-demand caching means 0 GitHub API calls when no tab is open.
 - **Safe across personal & work machines:** Private repo configs live in `~/.config/software-factory/`—never committed to this repo.
+- **Stays current on its own:** Every 15 minutes `factory self-update` fetches `main`, runs the test suite on the new commit in a throwaway worktree, and fast-forwards the checkout only if it passes. It then re-applies the schedule and runs `doctor`, retrying those two each run until they succeed. Failing tests leave the checkout as it was and raise one desktop notification per broken commit; other failures notify on every run until fixed. Set `self_update.gh_user` when the factory repo is private under a different `gh` account than the one the factory works as.
 
 ---
 
@@ -104,7 +105,8 @@ cd software-factory
 | `factory queue "<request>" --repo <repo>` | Draft a codebase-grounded GitHub issue via `retro_model` |
 | `factory setup-labels <owner/repo>` | Create/update all 7 factory labels on a repo |
 | `factory doctor [--fix]` | Verify environment (and `--fix` missing labels, orphan worktrees, stale threads) |
-| `factory install-schedule` / `uninstall-schedule` | Install/remove watcher timer, daily retro timer, and live dashboard service |
+| `factory install-schedule` / `uninstall-schedule` | Install/remove watcher timer, daily retro timer, self-update timer, and live dashboard service |
+| `factory self-update` | Fast-forward this checkout to the latest `main` if its tests pass, then re-apply the schedule and run `doctor` |
 | `factory watch [--force]` | Run one zero-token change-detection + dispatch pass |
 | `factory dispatch` | Run the deterministic orchestrator directly |
 | `factory status [--watch] [--offline]` | Live multi-repo terminal board and telemetry |

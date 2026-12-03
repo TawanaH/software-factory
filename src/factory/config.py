@@ -128,6 +128,25 @@ class DashboardConfig:
         )
 
 
+@dataclass
+class SelfUpdateConfig:
+    enabled: bool = True
+    interval_minutes: int = 15
+    branch: str = "main"
+    gh_user: str = ""  # gh account to fetch as; empty uses git's own credentials
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "SelfUpdateConfig":
+        if not data:
+            return cls()
+        return cls(
+            enabled=bool(data.get("enabled", True)),
+            interval_minutes=max(1, int(data.get("interval_minutes", 15))),
+            branch=str(data.get("branch") or "main").strip(),
+            gh_user=str(data.get("gh_user") or "").strip(),
+        )
+
+
 DEFAULT_NOTIFY_EVENTS = ["pr_ready", "blocked", "escalated", "auto_merged"]
 
 
@@ -181,6 +200,7 @@ class FactoryConfig:
     retro: RetroConfig = field(default_factory=RetroConfig)
     dashboard: DashboardConfig = field(default_factory=DashboardConfig)
     notifications: NotificationConfig = field(default_factory=NotificationConfig)
+    self_update: SelfUpdateConfig = field(default_factory=SelfUpdateConfig)
     driver_options: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -207,6 +227,7 @@ class FactoryConfig:
             retro=RetroConfig.from_dict(data.get("retro")),
             dashboard=DashboardConfig.from_dict(data.get("dashboard")),
             notifications=NotificationConfig.from_dict(data.get("notifications")),
+            self_update=SelfUpdateConfig.from_dict(data.get("self_update")),
             driver_options=dict(data.get("driver_options") or {}),
         )
 

@@ -37,6 +37,7 @@ from .retro import run_retro
 from .reviewer import run_review
 from .scheduler import install_schedule, uninstall_schedule
 from .telemetry import TelemetryStore
+from .updater import UpdateError, notify_desktop, self_update
 from .watcher import Watcher
 
 
@@ -257,6 +258,22 @@ def cmd_install_schedule(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_self_update(args: argparse.Namespace) -> int:
+    root = factory_root()
+    factory_bin = str(root / "bin" / "factory")
+    try:
+        config = load_factory_config()
+        post_update = [[factory_bin, "install-schedule"], [factory_bin, "doctor"]]
+        for line in self_update(root, config.self_update, post_update, state_home()):
+            print(line)
+    except Exception as exc:  # noqa: BLE001 - every failure must reach the user
+        detail = str(exc) or type(exc).__name__
+        print(f"self-update failed: {detail}", file=sys.stderr)
+        notify_desktop("Software factory update failed", detail.splitlines()[0])
+        return 1
+    return 0
+
+
 def cmd_uninstall_schedule(args: argparse.Namespace) -> int:
     for line in uninstall_schedule():
         print(line)
@@ -468,6 +485,9 @@ def build_parser() -> argparse.ArgumentParser:
     ins = sub.add_parser("install-schedule", help="Install watcher timer, daily retro timer, and live dashboard service")
     ins.add_argument("--dry-run", action="store_true", help="Show files without installing")
     ins.set_defaults(func=cmd_install_schedule)
+
+    su = sub.add_parser("self-update", help="Pull the latest factory code if its tests pass, then re-apply the schedule")
+    su.set_defaults(func=cmd_self_update)
 
     uns = sub.add_parser("uninstall-schedule", help="Remove installed watcher, retro, and dashboard services")
     uns.set_defaults(func=cmd_uninstall_schedule)
