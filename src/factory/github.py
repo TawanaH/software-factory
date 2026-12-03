@@ -311,11 +311,6 @@ class GitHubClient:
         path = self._REACTION_PATHS[kind].format(repo=repo, id=target_id)
         self._run(["api", "-X", "POST", path, "-f", f"content={content}", "--silent"])
 
-    def has_reaction(self, repo: str, kind: str, target_id: int, content: str, login: str) -> bool:
-        path = self._REACTION_PATHS[kind].format(repo=repo, id=target_id)
-        reactions = self._paginate(f"{path}?content={content}")
-        return any(((r.get("user") or {}).get("login")) == login for r in reactions)
-
     def comment_issue(self, repo: str, issue_num: int, body: str) -> None:
         self._run(["issue", "comment", str(issue_num), "--repo", repo, "--body", body])
 

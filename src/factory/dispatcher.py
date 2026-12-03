@@ -137,7 +137,7 @@ class Dispatcher:
 
     def run(self) -> list[str]:
         owner = self.gh.get_owner()
-        self.owner = owner
+        self._routed: set[tuple[str, str, int]] | None = None
         actions: list[str] = []
         errors: list[str] = []
 
@@ -241,17 +241,33 @@ class Dispatcher:
             return current_count
 
     def _react(self, repo_name: str, kind: str, target_id: int, content: str) -> None:
-        """GitHub status for the human. Cosmetic, except 👀 also marks a comment as routed."""
+        """Status for the human on GitHub. Purely cosmetic: a failure is logged, never raised."""
+        if kind not in {"issue", "comment", "review_comment"}:
+            return  # GitHub has no reactions on review summaries.
         try:
             self.gh.add_reaction(repo_name, kind, target_id, content)
         except Exception as exc:  # noqa: BLE001
             print(f"warning: no {content} reaction on {repo_name} {kind} {target_id}: {exc}", file=sys.stderr)
 
     def _already_routed(self, repo_name: str, kind: str, comment: dict[str, Any]) -> bool:
-        """We put 👀 on a comment when we hand it to a worker, so each comment is routed once."""
-        if int(((comment.get("reactions") or {}).get("eyes")) or 0) == 0:
-            return False
-        return self.gh.has_reaction(repo_name, kind, int(comment["id"]), "eyes", self.owner)
+        """Each comment goes to a worker once. The record is ours alone, unlike a reaction the human can add."""
+        if self._routed is None:
+            self._routed = {
+                (str(ev.get("repo")), str(ev.get("kind")), int(ev.get("comment_id") or 0))
+                for ev in self.telemetry.read_events()
+                if ev.get("event") == "comment_routed"
+            }
+        return (repo_name, kind, int(comment.get("id", 0))) in self._routed
+
+    def _mark_routed(self, repo_name: str, issue_num: int, items: list[dict[str, Any]]) -> None:
+        """Call only after the worker was woken, so a failed wake leaves the comments to route again."""
+        for item in items:
+            self.telemetry.record(
+                "comment_routed", repo=repo_name, issue=issue_num, kind=item["kind"], comment_id=item["id"], url=item["url"]
+            )
+            if self._routed is not None:
+                self._routed.add((repo_name, item["kind"], int(item["id"])))
+            self._react(repo_name, item["kind"], int(item["id"]), "eyes")
 
     def _get_worker_status(self, repo: RepoConfig, title: str) -> WorkerStatus | None:
         fn = getattr(self.driver, "get_worker_status", None)
@@ -731,8 +747,7 @@ class Dispatcher:
             # Manual LGTM merge path. Reactions on the LGTM show where it stands:
             # 👀 waiting on CI, 🚀 merged, 😕 refused (the reply says why).
             def react_lgtm(content: str, ev: dict[str, Any] = approval) -> None:
-                if ev.get("kind"):
-                    self._react(repo.name, ev["kind"], ev["id"], content)
+                self._react(repo.name, ev["kind"], ev["id"], content)
 
             if not repo.auto_merge_on_lgtm:
                 react_lgtm("confused")
@@ -802,7 +817,7 @@ class Dispatcher:
                     )
                     react_lgtm("confused")
                     actions.append(f"merge-ci-timeout {repo.name}#{pr_num}")
-                elif not approval.get("eyes"):
+                else:
                     react_lgtm("eyes")
                 continue
 
@@ -925,7 +940,6 @@ class Dispatcher:
                     "body": c.get("body") or "",
                     "created_at": parse_iso(created),
                     "kind": "comment",
-                    "eyes": int(((c.get("reactions") or {}).get("eyes")) or 0),
                 }
             )
         for r in reviews:
@@ -938,8 +952,7 @@ class Dispatcher:
                     "author": ((r.get("user") or {}).get("login")) or "",
                     "body": r.get("body") or "",
                     "created_at": parse_iso(submitted),
-                    "kind": None,
-                    "eyes": 0,
+                    "kind": "review",
                 }
             )
 
@@ -1294,7 +1307,7 @@ class Dispatcher:
                 continue
             num = int(issue["number"])
             answers = [
-                c
+                {"url": str(c.get("html_url") or ""), "kind": "comment", "id": int(c.get("id", 0))}
                 for c in self._owner_replies_after_bot(self.gh.list_issue_comments(repo.name, num), trusted)
                 if not self._already_routed(repo.name, "comment", c)
             ]
@@ -1316,6 +1329,7 @@ class Dispatcher:
                 f"The author replied on the issue. Read the new comments and carry on "
                 f"following {self.factory_dir}/prompts/worker.md from where you stopped.\n"
                 f"REPO={repo.name} ISSUE={num} START={start_branch} FACTORY={self.factory_dir}"
+                + self._open_feedback_note(repo.name, num)
             )
             try:
                 ref = self._wake_worker(repo, num, start_branch, msg, model)
@@ -1328,12 +1342,27 @@ class Dispatcher:
                 )
                 raise
             in_progress_count += 1
-            for c in answers:
-                self._react(repo.name, "comment", int(c["id"]), "eyes")
+            self._mark_routed(repo.name, num, answers)
             self.telemetry.record("issue_unblocked", repo=repo.name, issue=num)
             actions.append(f"unblocked {repo.name}#{num} -> {ref}")
 
         return actions, in_progress_count
+
+    def _open_feedback_note(self, repo_name: str, issue_num: int) -> str:
+        """Links from the issue's last feedback round if that round never finished, so a resumed worker sees them."""
+        last_round: dict[str, Any] | None = None
+        finished = False
+        for ev in self.telemetry.read_events():
+            if ev.get("repo") != repo_name or ev.get("issue") != issue_num:
+                continue
+            if ev.get("event") == "review_feedback_routed":
+                last_round, finished = ev, False
+            elif ev.get("event") in {"pr_opened", "pr_updated"} and last_round is not None:
+                finished = True
+        if last_round is None or finished or not last_round.get("urls"):
+            return ""
+        links = "\n".join(f"- {u}" for u in last_round["urls"])
+        return f"\nReview comments from the last round, still yours to answer if they have no 🏭 reply:\n{links}"
 
     @staticmethod
     def _owner_replies_after_bot(
@@ -1408,15 +1437,14 @@ class Dispatcher:
                 )
                 raise
             in_progress_count += 1
-            for item in unhandled:
-                if item["kind"]:
-                    self._react(repo.name, item["kind"], item["id"], "eyes")
+            self._mark_routed(repo.name, num, unhandled)
             self.telemetry.record(
                 "review_feedback_routed",
                 repo=repo.name,
                 issue=num,
                 pr=pr_num,
                 comment_count=len(unhandled),
+                urls=[item["url"] for item in unhandled],
             )
             actions.append(f"feedback {repo.name}#{num} (PR #{pr_num}, {len(unhandled)} comments) -> {ref}")
 
@@ -1425,7 +1453,7 @@ class Dispatcher:
     def _find_unhandled_review_feedback(
         self, repo_name: str, pr_num: int, trusted: set[str] | str
     ) -> list[dict[str, Any]]:
-        """Owner comments with no 🏭 reply and no 👀 yet, as {url, kind, id}. kind is None for review summaries."""
+        """Owner comments with no 🏭 reply that were never routed, as {url, kind, id}."""
         allowed = {trusted} if isinstance(trusted, str) else trusted
         unhandled: list[dict[str, Any]] = []
 
@@ -1492,8 +1520,10 @@ class Dispatcher:
             ):
                 continue
             url = str(r.get("html_url") or "")
-            if not _is_linked_by_later_bot(url, parse_iso(submitted)):
-                unhandled.append({"url": url or f"review:{r.get('id')}", "kind": None, "id": int(r.get("id", 0))})
+            if not _is_linked_by_later_bot(url, parse_iso(submitted)) and not self._already_routed(
+                repo_name, "review", r
+            ):
+                unhandled.append({"url": url or f"review:{r.get('id')}", "kind": "review", "id": int(r.get("id", 0))})
 
         for c in general:
             author = ((c.get("user") or {}).get("login")) or ""

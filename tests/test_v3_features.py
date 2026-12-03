@@ -140,9 +140,6 @@ class MultiRepoMockGH:
                     summary = c.setdefault("reactions", {})
                     summary[content] = int(summary.get(content, 0)) + 1
 
-    def has_reaction(self, repo: str, kind: str, target_id: int, content: str, login: str) -> bool:
-        return (repo, kind, target_id, content, login) in self.reactions
-
     def reactions_on(self, kind: str, target_id: int) -> list[str]:
         return [r[3] for r in self.reactions if r[1] == kind and r[2] == target_id]
 
@@ -467,6 +464,35 @@ class TestV3Features(unittest.TestCase):
             # The worker finished without a reply that links the comments (Raven #118's double wake).
             actions = Dispatcher(FactoryConfig(), [repo], gh, drv, telemetry=tel).run()
             self.assertFalse(any(a.startswith("feedback") for a in actions))
+
+    def test_a_hand_added_eyes_reaction_does_not_hide_a_comment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            repo, gh, drv = self._feedback_fixture(state)
+            gh.pr_issue_comments[("acme/app", 10)][0]["reactions"] = {"eyes": 1}
+            gh.reactions.append(("acme/app", "comment", 5, "eyes", "tawana"))
+            actions = Dispatcher(FactoryConfig(), [repo], gh, drv, telemetry=TelemetryStore(state)).run()
+            self.assertTrue(any(a.startswith("feedback acme/app#1 (PR #10, 2 comments)") for a in actions))
+
+    def test_unblock_reminds_the_worker_of_unanswered_feedback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            repo, gh, drv = self._feedback_fixture(state)
+            tel = TelemetryStore(state)
+            Dispatcher(FactoryConfig(), [repo], gh, drv, telemetry=tel).run()
+            # The worker blocked mid-round with a question; the author answers on the issue.
+            gh.issues_by_repo_label[("acme/app", "factory:pr-open")] = []
+            gh.issues_by_repo_label[("acme/app", "factory:blocked")] = [
+                {"number": 1, "body": "", "labels": [{"name": "factory:blocked"}]},
+            ]
+            gh.issue_comments[("acme/app", 1)] = [
+                {"id": 20, "user": {"login": "tawana"}, "body": "🏭 Question?"},
+                {"id": 21, "user": {"login": "tawana"}, "body": "Answer"},
+            ]
+            Dispatcher(FactoryConfig(), [repo], gh, drv, telemetry=tel).run()
+            prompts = [w["prompt"] for w in drv.launched + drv.sent if "replied on the issue" in w["prompt"]]
+            self.assertEqual(len(prompts), 1)
+            self.assertIn("https://github.com/acme/app/pull/10#discussion_r7", prompts[0])
 
     def test_unblock_answer_gets_eyes_and_wakes_once(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

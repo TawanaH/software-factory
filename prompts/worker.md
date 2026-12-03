@@ -116,7 +116,7 @@ When woken by the dispatcher with `PR` and unhandled author comment links:
    - General PR comment: `gh api -X POST repos/$REPO/issues/comments/<id>/reactions -f content=rocket`
    - Review summaries can't take reactions; the reply is enough.
 5. If unclear or risky, reply with your question and finish with **Ending B**.
-6. Re-run `factory preflight`, wait for CI (step 6), and finish with **Ending A**, commenting `🏭 PR updated: <PR url>` on the issue.
+6. Re-run `factory preflight`, wait for CI as in the main flow's step 6, and finish with **Ending A**, commenting `🏭 PR updated: <PR url>` on the issue.
 
 ## Stacked PR Rebase Mode
 When woken by the dispatcher with `OLD_BASE` and `START` after a parent PR was merged:
