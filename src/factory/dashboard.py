@@ -462,13 +462,10 @@ def make_dashboard_server(
         def do_GET(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
             query = self.path.split("?", 1)[1] if "?" in self.path else ""
-            if path in ("/", "/index.html"):
-                self._send(HTTPStatus.OK, "text/html; charset=utf-8", page_bytes)
-                return
-            if path == "/healthz":
+            if path == "/healthz" or path.endswith("/healthz"):
                 self._send(HTTPStatus.OK, "application/json", b'{"ok":true}')
                 return
-            if path == "/api/state":
+            if path == "/api/state" or path.endswith("/api/state"):
                 force = "refresh=1" in query
                 try:
                     data = cache.get(force=force)
@@ -477,6 +474,9 @@ def make_dashboard_server(
                 except Exception as exc:  # noqa: BLE001
                     err = json.dumps({"error": str(exc)}).encode("utf-8")
                     self._send(HTTPStatus.INTERNAL_SERVER_ERROR, "application/json", err)
+                return
+            if path in ("/", "/index.html") or not path.endswith((".ico", ".png", ".js", ".css")):
+                self._send(HTTPStatus.OK, "text/html; charset=utf-8", page_bytes)
                 return
             self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not Found")
 
@@ -1030,7 +1030,8 @@ async function fetchLive(force = false) {
   const pulse = document.getElementById("pulse");
   pill.textContent = "syncing…";
   try {
-    const resp = await fetch("/api/state" + (force ? "?refresh=1" : ""), {cache: "no-store"});
+    const base = window.location.pathname.replace(/\/index\.html$/, "").replace(/\/+$/, "");
+    const resp = await fetch(base + "/api/state" + (force ? "?refresh=1" : ""), {cache: "no-store"});
     if (!resp.ok) throw new Error("HTTP " + resp.status);
     const data = await resp.json();
     pulse.classList.remove("err");
