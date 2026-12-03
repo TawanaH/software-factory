@@ -94,8 +94,9 @@ def is_bot_comment(body: str | None) -> bool:
 def is_lgtm(body: str | None) -> bool:
     if not body:
         return False
-    cleaned = re.sub(r"[\s.!?,;:]+$", "", body.strip())
-    return cleaned.lower() == "lgtm"
+    cleaned = re.sub(r"[\s.!?,;:]+$", "", body.strip()).lower()
+    # Any order of the four letters, so quick typos like "ltgm" or "lgmt" still approve.
+    return len(cleaned) == 4 and sorted(cleaned) == sorted("lgtm")
 
 
 def parse_slash_command(body: str | None) -> tuple[str, str] | None:

@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from factory.github import CommandResult, GitHubClient  # noqa: E402
+from factory.github import CommandResult, GitHubClient, is_lgtm  # noqa: E402
 
 
 class FakeGh(GitHubClient):
@@ -42,6 +42,16 @@ class TestEditPrBase(unittest.TestCase):
         gh.edit_pr_base("o/r", 7, "dev")
         self.assertEqual(gh.calls[0][:4], ["api", "-X", "PATCH", "repos/o/r/pulls/7"])
         self.assertIn("base=dev", gh.calls[0])
+
+
+class TestIsLgtm(unittest.TestCase):
+    def test_accepts_lgtm_and_letter_order_typos(self) -> None:
+        for body in ("LGTM", "lgtm!", " Lgtm. ", "LTGM", "lgmt", "LGTM!!"):
+            self.assertTrue(is_lgtm(body), body)
+
+    def test_rejects_anything_else(self) -> None:
+        for body in ("", "LGTM but rename x", "lgtmm", "lgt", "looks good", "🏭 LGTM"):
+            self.assertFalse(is_lgtm(body), body)
 
 
 if __name__ == "__main__":
