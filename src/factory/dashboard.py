@@ -25,6 +25,7 @@ from .dispatcher import branch_for_issue, worker_title
 from .drivers import BaseDriver, WorkerStatus, get_driver
 from .github import GitHubClient
 from .telemetry import TelemetryStore, utc_now_iso
+from .usage import collect_model_usage, collect_quota, lookup_issue_usage
 
 
 def resolve_bind_host(bind: str) -> str:
@@ -81,6 +82,8 @@ def collect_live_state(
     telemetry: TelemetryStore,
     days: int = 7,
     live: bool = True,
+    t3_db_path: str | Path | None = None,
+    t3_logs_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Build a complete, JSON-serializable snapshot of all watched repos, workers, and metrics."""
     labels = config.labels
@@ -90,6 +93,9 @@ def collect_live_state(
         labels["pr_open"],
         labels["blocked"],
     ]
+
+    model_usage = _safe_model_usage(config.driver, t3_db_path)
+    quota = _safe_quota(config.driver, t3_logs_dir)
 
     summary = telemetry.summarize(days=days)
     recent_events = list(reversed(summary.get("events", [])[-30:]))
@@ -248,6 +254,12 @@ def collect_live_state(
             except Exception as exc:  # noqa: BLE001
                 repo_error = str(exc)
 
+        for lane_items in (in_progress, blocked, pr_open):
+            for it in lane_items:
+                it["token_usage"] = lookup_issue_usage(model_usage, repo.name, it["number"])
+        for it in merged:
+            it["token_usage"] = lookup_issue_usage(model_usage, repo.name, it.get("issue"))
+
         total_queued += len(queued)
         total_in_progress += len(in_progress)
         total_blocked += len(blocked)
@@ -305,7 +317,30 @@ def collect_live_state(
         "repos": repo_cards,
         "telemetry": summary_clean,
         "recent_events": recent_events,
+        "model_usage": model_usage,
+        "quota": quota,
     }
+
+
+def _safe_model_usage(driver: str, t3_db_path: str | Path | None) -> dict[str, Any]:
+    try:
+        return collect_model_usage(driver=driver, t3_db_path=t3_db_path)
+    except Exception as exc:  # noqa: BLE001
+        return {"available": False, "reason": str(exc), "windows": {}, "by_issue": {}}
+
+
+def _safe_quota(driver: str, logs_dir: str | Path | None) -> dict[str, Any]:
+    try:
+        return collect_quota(driver=driver, logs_dir=logs_dir)
+    except Exception as exc:  # noqa: BLE001
+        return {"available": False, "reason": str(exc), "providers": []}
+
+
+def _fmt_tokens(n: int) -> str:
+    for div, suffix in ((1_000_000_000, "B"), (1_000_000, "M"), (1_000, "k")):
+        if n >= div:
+            return f"{n / div:.1f}{suffix}"
+    return str(n)
 
 
 def format_terminal_status(state: dict[str, Any]) -> str:
@@ -382,6 +417,27 @@ def format_terminal_status(state: dict[str, Any]) -> str:
     )
     if tel.get("reviewer_categories"):
         lines.append(f"  reviewer flags: {tel['reviewer_categories']}")
+
+    quota = state.get("quota") or {}
+    for prov in quota.get("providers") or []:
+        parts = [
+            f"{w['label']} {w['used_pct']:.0f}% used" + (" (reset since)" if w.get("reset") else "")
+            for w in prov.get("windows", [])
+            if w.get("used_pct") is not None
+        ]
+        if parts:
+            lines.append(f"  quota[{prov['provider']}]: " + ", ".join(parts))
+
+    usage = state.get("model_usage") or {}
+    day = ((usage.get("windows") or {}).get("24h") or {}).get("all") if usage.get("available") else None
+    if day and day.get("models"):
+        lines.append("\nT3 model usage (24h, all threads):")
+        for m in day["models"]:
+            hit = m.get("cache_hit_rate")
+            lines.append(
+                f"  {m['model']:<32} turns={m['turns']:<5} total={_fmt_tokens(m['total_tokens']):<7} "
+                f"out={_fmt_tokens(m['output_tokens']):<7} cache={f'{hit*100:.0f}%' if hit is not None else 'n/a'}"
+            )
     return "\n".join(lines)
 
 
@@ -503,578 +559,922 @@ def serve_dashboard(
         server.server_close()
 
 
-_DASHBOARD_HTML_TEMPLATE = """<!DOCTYPE html>
+_DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="dark light" />
 <title>Software Factory · Mission Control</title>
 <style>
   :root {
-    --bg: var(--background, #0b0d12);
-    --surface: var(--card, #131720);
-    --surface2: var(--secondary, #1a202c);
-    --fg: var(--foreground, #eef2f8);
-    --muted: var(--muted-foreground, #8e99ad);
-    --bdr: var(--border, #262f40);
-    --ok: var(--success, #22c55e);
-    --warn: var(--warning, #f59e0b);
-    --info-c: var(--info, #3b82f6);
-    --err: var(--destructive, #ef4444);
-    --purp: var(--chart-4, #a855f7);
-    --code-bg: var(--code-background, #0f131b);
-    --rad: var(--radius, 10px);
-    --sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif);
-    --mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+    --bg: var(--background, #09090b);
+    --surface: var(--card, #111114);
+    --surface-2: var(--secondary, #18181c);
+    --surface-3: #1f1f24;
+    --fg: var(--foreground, #ededef);
+    --fg-2: #b4b4bb;
+    --muted: var(--muted-foreground, #8a8a93);
+    --faint: #5d5d66;
+    --line: var(--border, rgba(255, 255, 255, 0.075));
+    --line-2: rgba(255, 255, 255, 0.12);
+    --accent: #7c83f7;
+    --ok: var(--success, #46c38a);
+    --warn: var(--warning, #f0a541);
+    --err: var(--destructive, #ef5f5f);
+    --info: var(--info-color, #5aa9fa);
+    --purple: #a787f5;
+    --shadow: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 8px 24px -12px rgba(0, 0, 0, 0.6);
+    --r-lg: 12px;
+    --r-md: 8px;
+    --r-sm: 6px;
+    --sans: var(--font-sans, "Inter", "Inter var", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif);
+    --mono: var(--font-mono, "JetBrains Mono", "Berkeley Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
   }
   html[data-theme="light"] {
-    --bg: #f6f8fb;
+    --bg: #fafafa;
     --surface: #ffffff;
-    --surface2: #f1f4f9;
-    --fg: #111827;
-    --muted: #64748b;
-    --bdr: #dde3ee;
-    --code-bg: #eef2f7;
+    --surface-2: #f4f4f5;
+    --surface-3: #ececef;
+    --fg: #0f0f12;
+    --fg-2: #3f3f46;
+    --muted: #6b6b74;
+    --faint: #a1a1aa;
+    --line: rgba(0, 0, 0, 0.08);
+    --line-2: rgba(0, 0, 0, 0.14);
+    --accent: #5b61e6;
+    --ok: #16a067;
+    --warn: #c77c0e;
+    --err: #d93d3d;
+    --info: #2f7fd8;
+    --purple: #7d5ad6;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 6px 20px -14px rgba(0, 0, 0, 0.18);
   }
   * { box-sizing: border-box; }
+  html, body { margin: 0; }
   body {
-    margin: 0;
-    padding: 18px;
     background: var(--bg);
     color: var(--fg);
     font-family: var(--sans);
-    line-height: 1.45;
+    font-size: 13px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-feature-settings: "cv11", "ss01", "tnum";
   }
-  body.embedded {
-    background: transparent;
-    padding: 0;
-  }
-  .wrap { max-width: 1260px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+  body.embedded { background: transparent; }
+  body.embedded .shell { padding: 0; }
+  body.embedded .topbar { position: static; margin: 0 0 16px; border-radius: var(--r-lg); border: 1px solid var(--line); }
   a { color: inherit; text-decoration: none; }
-  a:hover { text-decoration: underline; }
+  a:hover { color: var(--fg); }
+  button { font: inherit; color: inherit; }
+  .num { font-family: var(--mono); font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+  .muted { color: var(--muted); }
+  .faint { color: var(--faint); }
 
-  /* Header */
+  /* ---------- Top bar ---------- */
   .topbar {
-    background: var(--surface);
-    border: 1px solid var(--bdr);
-    border-radius: var(--rad);
-    padding: 14px 16px;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
+    position: sticky; top: 0; z-index: 10;
+    background: color-mix(in srgb, var(--bg) 82%, transparent);
+    backdrop-filter: saturate(160%) blur(14px);
+    -webkit-backdrop-filter: saturate(160%) blur(14px);
+    border-bottom: 1px solid var(--line);
   }
-  .brand { display: flex; align-items: center; gap: 10px; }
-  .pulse {
-    width: 10px; height: 10px; border-radius: 50%;
-    background: var(--ok);
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 60%, transparent);
-    animation: pulse 2.2s infinite;
+  .topbar-inner {
+    max-width: 1320px; margin: 0 auto; padding: 12px 24px;
+    display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
   }
-  .pulse.err { background: var(--err); animation: none; }
-  @keyframes pulse {
-    0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 55%, transparent); }
-    70% { box-shadow: 0 0 0 8px transparent; }
-    100% { box-shadow: 0 0 0 0 transparent; }
+  .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .logo {
+    width: 28px; height: 28px; border-radius: 8px; flex: none;
+    background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 90%, #fff 10%), color-mix(in srgb, var(--accent) 55%, var(--purple)));
+    box-shadow: 0 0 0 1px var(--line-2) inset, 0 4px 14px -6px var(--accent);
+    display: grid; place-items: center;
   }
-  .brand h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
-  .brand-sub { font-family: var(--mono); font-size: 11px; color: var(--muted); }
-  .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .btn {
-    background: var(--surface2);
-    border: 1px solid var(--bdr);
-    color: var(--fg);
-    border-radius: 7px;
-    padding: 5px 10px;
-    font-size: 11.5px;
-    font-weight: 600;
-    cursor: pointer;
-    font-family: var(--sans);
+  .logo svg { width: 15px; height: 15px; color: #fff; }
+  .brand-text { min-width: 0; }
+  .brand-title { font-size: 14px; font-weight: 600; letter-spacing: -0.012em; display: flex; align-items: center; gap: 8px; }
+  .brand-title .sep { color: var(--faint); font-weight: 400; }
+  .brand-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11.5px; color: var(--muted); margin-top: 1px; }
+  .brand-meta span { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); display: inline-block; flex: none; }
+  .dot.ok { background: var(--ok); }
+  .dot.warn { background: var(--warn); }
+  .dot.err { background: var(--err); }
+  .dot.info { background: var(--info); }
+  .pulse { position: relative; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
+  .pulse::after {
+    content: ""; position: absolute; inset: -4px; border-radius: 50%;
+    border: 1.5px solid var(--ok); opacity: 0; animation: ring 2.4s cubic-bezier(.2,.7,.3,1) infinite;
   }
-  .btn:hover { border-color: var(--info-c); }
-  .meta-pill {
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--muted);
-    background: var(--surface2);
-    border: 1px solid var(--bdr);
-    border-radius: 999px;
-    padding: 3px 9px;
+  .pulse.err { background: var(--err); }
+  .pulse.err::after { display: none; }
+  .pulse.idle { background: var(--faint); }
+  .pulse.idle::after { display: none; }
+  @keyframes ring { 0% { transform: scale(.6); opacity: .8; } 100% { transform: scale(1.7); opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) { .pulse::after { animation: none; } }
+
+  .controls { display: flex; align-items: center; gap: 8px; }
+  .live-pill {
+    display: inline-flex; align-items: center; gap: 8px; height: 30px; padding: 0 10px 0 9px;
+    border: 1px solid var(--line); border-radius: 999px; background: var(--surface);
+    font-size: 11.5px; color: var(--fg-2); white-space: nowrap;
+  }
+  .live-track { width: 36px; height: 3px; border-radius: 3px; background: var(--surface-3); overflow: hidden; }
+  .live-fill { height: 100%; width: 100%; background: var(--ok); border-radius: 3px; transition: width 1s linear; }
+  .icon-btn {
+    height: 30px; min-width: 30px; padding: 0 10px; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    border: 1px solid var(--line); background: var(--surface); border-radius: var(--r-md);
+    font-size: 12px; font-weight: 500; color: var(--fg-2); cursor: pointer;
+    transition: background .15s, border-color .15s, color .15s;
+  }
+  .icon-btn:hover { background: var(--surface-2); border-color: var(--line-2); color: var(--fg); }
+  .icon-btn:focus-visible, .seg button:focus-visible, .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .icon-btn svg { width: 14px; height: 14px; }
+  .icon-btn.spin svg { animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .kbd { font-family: var(--mono); font-size: 10px; color: var(--faint); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
+
+  /* ---------- Layout ---------- */
+  .shell { max-width: 1320px; margin: 0 auto; padding: 24px 24px 56px; display: flex; flex-direction: column; gap: 20px; }
+  .panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-lg); box-shadow: var(--shadow); }
+  .panel-hd {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: 14px 18px; border-bottom: 1px solid var(--line);
+  }
+  .panel-bd { padding: 16px 18px; }
+  .h { margin: 0; font-size: 13px; font-weight: 600; letter-spacing: -0.006em; display: flex; align-items: center; gap: 8px; }
+  .h .count { font-family: var(--mono); font-size: 11px; font-weight: 500; color: var(--muted); }
+  .sub { font-size: 11.5px; color: var(--muted); }
+  .eyebrow { font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--faint); }
+
+  /* ---------- KPI strip ---------- */
+  .kpis { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); }
+  .kpi { padding: 16px 18px 15px; border-left: 1px solid var(--line); min-width: 0; }
+  .kpi:first-child { border-left: 0; }
+  .kpi-l { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kpi-v { font-family: var(--mono); font-size: 22px; font-weight: 500; letter-spacing: -0.03em; line-height: 1.25; margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .kpi-v small { font-size: 13px; color: var(--faint); font-weight: 400; letter-spacing: 0; }
+  .kpi-f { font-size: 11px; color: var(--faint); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .gauge { display: flex; gap: 3px; margin-top: 9px; }
+  .gauge i { flex: 1; height: 4px; border-radius: 2px; background: var(--surface-3); }
+  .gauge i.on { background: var(--warn); box-shadow: 0 0 8px -1px color-mix(in srgb, var(--warn) 60%, transparent); }
+  .tone-ok { color: var(--ok); }
+  .tone-warn { color: var(--warn); }
+  .tone-err { color: var(--err); }
+  .tone-info { color: var(--info); }
+  @media (max-width: 1100px) {
+    .kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .kpi:nth-child(4n + 1) { border-left: 0; }
+    .kpi:nth-child(n + 5) { border-top: 1px solid var(--line); }
+  }
+  @media (max-width: 560px) {
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .kpi { border-left: 1px solid var(--line); }
+    .kpi:nth-child(2n + 1) { border-left: 0; }
+    .kpi:nth-child(n + 3) { border-top: 1px solid var(--line); }
   }
 
-  /* Summary KPI + Models strip */
-  .kpi-grid {
-    display: grid;
-    grid-template-columns: repeat(6, 1fr);
-    gap: 10px;
-  }
-  @media (max-width: 900px) { .kpi-grid { grid-template-columns: repeat(3, 1fr); } }
-  @media (max-width: 520px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
-  .kpi {
-    background: var(--surface);
-    border: 1px solid var(--bdr);
-    border-radius: var(--rad);
-    padding: 11px 13px;
-  }
-  .kpi-v { font-family: var(--mono); font-size: 19px; font-weight: 700; line-height: 1.15; }
-  .kpi-l { font-size: 11px; color: var(--muted); margin-top: 3px; }
-  .slots { display: flex; gap: 4px; margin-top: 6px; }
-  .slot { height: 5px; flex: 1; border-radius: 3px; background: var(--surface2); border: 1px solid var(--bdr); }
-  .slot.on { background: var(--warn); border-color: var(--warn); }
+  /* ---------- Roles ---------- */
+  .roles { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding: 10px 18px; }
+  .role { display: inline-flex; align-items: center; height: 24px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); overflow: hidden; font-size: 11.5px; }
+  .role b { font-weight: 500; color: var(--muted); padding: 0 8px; border-right: 1px solid var(--line); height: 100%; display: inline-flex; align-items: center; }
+  .role span { font-family: var(--mono); padding: 0 8px; color: var(--fg); }
 
-  .models-bar {
-    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
-    background: var(--surface); border: 1px solid var(--bdr); border-radius: var(--rad);
-    padding: 9px 14px; font-size: 11.5px;
-  }
-  .models-lbl { font-family: var(--mono); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-right: 4px; }
-  .mchip {
-    font-family: var(--mono); font-size: 11px; padding: 2px 8px; border-radius: 6px;
-    background: var(--surface2); border: 1px solid var(--bdr);
-  }
-  .mchip b { color: var(--muted); font-weight: 500; margin-right: 4px; }
-
-  /* Action Needed */
-  .action-box {
-    background: color-mix(in srgb, var(--warn) 9%, var(--surface));
-    border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--bdr));
-    border-radius: var(--rad);
-    padding: 12px 14px;
-  }
-  .sec-hd {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px;
-  }
-  .sec-title {
-    margin: 0; font-size: 11.5px; font-weight: 700; text-transform: uppercase;
-    letter-spacing: 0.06em; color: var(--muted);
-  }
-  .action-list { display: flex; flex-direction: column; gap: 7px; }
-  .action-item {
-    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-    background: var(--surface); border: 1px solid var(--bdr); border-radius: 8px; padding: 8px 11px;
-    font-size: 12.5px;
-  }
-
-  /* Filter Tabs */
-  .tabs { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-  .tab {
-    background: var(--surface); border: 1px solid var(--bdr); color: var(--muted);
-    border-radius: 999px; padding: 4px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer;
-    font-family: var(--mono);
-  }
-  .tab.active {
-    background: color-mix(in srgb, var(--info-c) 16%, var(--surface));
-    border-color: var(--info-c);
-    color: var(--fg);
-  }
-
-  /* Repo Pipeline Card */
-  .repo-card {
-    background: var(--surface);
-    border: 1px solid var(--bdr);
-    border-radius: var(--rad);
-    padding: 14px;
-  }
-  .repo-head {
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
-    margin-bottom: 12px;
-  }
-  .repo-name { font-size: 14px; font-weight: 700; font-family: var(--mono); }
-  .repo-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); display: flex; gap: 8px; flex-wrap: wrap; }
-
-  .lanes {
-    display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    gap: 9px;
-  }
-  @media (max-width: 980px) { .lanes { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-  @media (max-width: 560px) { .lanes { grid-template-columns: 1fr; } }
-  .lane {
-    background: var(--surface2);
-    border: 1px solid var(--bdr);
-    border-radius: 8px;
-    padding: 9px;
-    min-height: 92px;
-    display: flex; flex-direction: column; gap: 7px;
-  }
-  .lane-hd {
-    display: flex; align-items: center; justify-content: space-between;
-    font-family: var(--mono); font-size: 10.5px; font-weight: 700; text-transform: uppercase;
-    letter-spacing: 0.05em; color: var(--muted); padding-bottom: 4px; border-bottom: 1px solid var(--bdr);
-  }
-  .lane-cnt {
-    background: var(--surface); border: 1px solid var(--bdr); border-radius: 999px;
-    padding: 0 6px; font-size: 10px; color: var(--fg);
-  }
-  .card {
-    background: var(--surface);
-    border: 1px solid var(--bdr);
-    border-radius: 7px;
-    padding: 8px 9px;
-    font-size: 12px;
-    display: flex; flex-direction: column; gap: 5px;
-  }
-  .card.run { border-left: 3px solid var(--warn); }
-  .card.blk { border-left: 3px solid var(--err); }
-  .card.pr  { border-left: 3px solid var(--info-c); }
-  .card.ok  { border-left: 3px solid var(--ok); }
-  .card.que { border-left: 3px solid var(--muted); }
-  .card-title { font-weight: 600; word-break: break-word; }
-  .card-sub { font-family: var(--mono); font-size: 10.5px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
-  .empty { font-size: 11px; color: var(--muted); font-style: italic; padding: 6px 2px; }
-
+  /* ---------- Badges ---------- */
   .badge {
-    display: inline-block; font-family: var(--mono); font-size: 10px; font-weight: 700;
-    padding: 1px 6px; border-radius: 999px; border: 1px solid transparent;
+    display: inline-flex; align-items: center; gap: 4px; height: 19px; padding: 0 7px; border-radius: 5px;
+    font-size: 10.5px; font-weight: 500; white-space: nowrap; border: 1px solid var(--line);
+    color: var(--fg-2); background: var(--surface-2);
   }
-  .b-ok { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
-  .b-warn { background: color-mix(in srgb, var(--warn) 15%, transparent); color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
-  .b-info { background: color-mix(in srgb, var(--info-c) 15%, transparent); color: var(--info-c); border-color: color-mix(in srgb, var(--info-c) 40%, transparent); }
-  .b-err { background: color-mix(in srgb, var(--err) 15%, transparent); color: var(--err); border-color: color-mix(in srgb, var(--err) 40%, transparent); }
-  .b-purp { background: color-mix(in srgb, var(--purp) 15%, transparent); color: var(--purp); border-color: color-mix(in srgb, var(--purp) 40%, transparent); }
-  .b-mut { background: var(--code-bg); color: var(--muted); border-color: var(--bdr); }
+  .badge::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; display: none; }
+  .badge.dotted::before { display: inline-block; }
+  .b-ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 10%, transparent); border-color: color-mix(in srgb, var(--ok) 26%, transparent); }
+  .b-warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, transparent); border-color: color-mix(in srgb, var(--warn) 26%, transparent); }
+  .b-err { color: var(--err); background: color-mix(in srgb, var(--err) 10%, transparent); border-color: color-mix(in srgb, var(--err) 26%, transparent); }
+  .b-info { color: var(--info); background: color-mix(in srgb, var(--info) 10%, transparent); border-color: color-mix(in srgb, var(--info) 26%, transparent); }
+  .b-purp { color: var(--purple); background: color-mix(in srgb, var(--purple) 10%, transparent); border-color: color-mix(in srgb, var(--purple) 26%, transparent); }
+  .b-mono { font-family: var(--mono); font-size: 10.5px; }
+  a.badge:hover { border-color: currentColor; }
 
-  /* Bottom Analytics + Feed */
-  .bottom { display: grid; grid-template-columns: 1fr 1.2fr; gap: 14px; }
-  @media (max-width: 820px) { .bottom { grid-template-columns: 1fr; } }
-  .panel {
-    background: var(--surface); border: 1px solid var(--bdr); border-radius: var(--rad); padding: 14px;
+  /* ---------- Action needed ---------- */
+  .action { border-color: color-mix(in srgb, var(--warn) 30%, var(--line)); background: linear-gradient(180deg, color-mix(in srgb, var(--warn) 5%, var(--surface)), var(--surface) 70%); }
+  .action .panel-hd { border-bottom-color: color-mix(in srgb, var(--warn) 18%, var(--line)); }
+  .rows { display: flex; flex-direction: column; }
+  .row {
+    display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 12px;
+    padding: 10px 18px; border-top: 1px solid var(--line);
   }
-  .bar-row { display: grid; grid-template-columns: 140px 1fr 34px; gap: 8px; align-items: center; margin: 6px 0; font-size: 11.5px; }
-  .bar-track { height: 8px; background: var(--surface2); border-radius: 999px; overflow: hidden; }
-  .bar-fill { height: 100%; background: var(--ok); border-radius: 999px; }
-  .bar-fill.cat { background: var(--info-c); }
-  .feed { display: flex; flex-direction: column; gap: 6px; max-height: 260px; overflow-y: auto; }
-  .ev {
-    display: flex; justify-content: space-between; gap: 8px; font-size: 11.5px;
-    padding: 5px 8px; background: var(--surface2); border-radius: 6px; font-family: var(--mono);
+  .row:first-child { border-top: 0; }
+  .row:hover { background: color-mix(in srgb, var(--surface-2) 60%, transparent); }
+  .row-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row-title .ref { font-family: var(--mono); color: var(--muted); margin-right: 6px; }
+  .row-badges { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; align-items: center; }
+
+  /* ---------- Segmented controls ---------- */
+  .seg { display: inline-flex; padding: 2px; gap: 2px; background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-md); }
+  .seg button {
+    border: 0; background: transparent; height: 24px; padding: 0 10px; border-radius: 6px;
+    font-size: 11.5px; font-weight: 500; color: var(--muted); cursor: pointer; white-space: nowrap;
+    transition: color .15s, background .15s;
   }
-  .ev-ts { color: var(--muted); white-space: nowrap; }
+  .seg button:hover { color: var(--fg); }
+  .seg button[aria-pressed="true"] { background: var(--surface); color: var(--fg); box-shadow: 0 0 0 1px var(--line-2), 0 1px 2px rgba(0,0,0,.18); }
+  .seg-group { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+
+  /* ---------- Model usage ---------- */
+  .usage-summary { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); border-bottom: 1px solid var(--line); }
+  .usage-summary > div { padding: 14px 18px; border-left: 1px solid var(--line); min-width: 0; }
+  .usage-summary > div:first-child { border-left: 0; }
+  .usage-summary .v { font-family: var(--mono); font-size: 17px; font-weight: 500; letter-spacing: -0.02em; margin-top: 3px; font-variant-numeric: tabular-nums; }
+  .usage-summary .l { font-size: 11px; color: var(--muted); }
+  @media (max-width: 900px) {
+    .usage-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .usage-summary > div:nth-child(2n + 1) { border-left: 0; }
+    .usage-summary > div:nth-child(n + 3) { border-top: 1px solid var(--line); }
+  }
+  .share { padding: 16px 18px 6px; }
+  .share-bar { display: flex; height: 8px; border-radius: 4px; overflow: hidden; gap: 2px; background: var(--surface-2); }
+  .share-bar i { display: block; height: 100%; min-width: 2px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 10px; font-size: 11.5px; color: var(--fg-2); }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .legend i { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+  .legend em { font-style: normal; color: var(--muted); font-family: var(--mono); font-size: 11px; }
+
+  .utable { width: 100%; padding: 6px 0 4px; }
+  .urow {
+    display: grid;
+    grid-template-columns: minmax(180px, 2.1fr) 0.7fr 0.6fr 1fr 1.5fr 1fr 0.9fr 0.9fr;
+    gap: 14px; align-items: center; padding: 10px 18px; border-top: 1px solid var(--line);
+  }
+  .urow.head { border-top: 0; padding-top: 8px; padding-bottom: 8px; font-size: 11px; color: var(--faint); font-weight: 500; }
+  .urow.head > div:not(:first-child), .urow .r { text-align: right; }
+  .urow:not(.head):hover { background: color-mix(in srgb, var(--surface-2) 55%, transparent); }
+  .mname { display: flex; align-items: center; gap: 9px; min-width: 0; }
+  .mname .sw { width: 10px; height: 10px; border-radius: 3px; flex: none; }
+  .mname .nm { font-family: var(--mono); font-size: 12px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mname .meta { display: flex; gap: 6px; align-items: center; margin-top: 3px; }
+  .cell-main { font-family: var(--mono); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .cell-sub { font-size: 10.5px; color: var(--faint); font-family: var(--mono); margin-top: 1px; white-space: nowrap; }
+  .mini { height: 4px; border-radius: 2px; background: var(--surface-3); overflow: hidden; margin-top: 6px; }
+  .mini i { display: block; height: 100%; border-radius: 2px; }
+  .split { display: flex; height: 4px; border-radius: 2px; overflow: hidden; background: var(--surface-3); margin-top: 6px; }
+  .split i { display: block; height: 100%; }
+  .lbl-m { display: none; }
+  @media (max-width: 900px) {
+    .urow.head { display: none; }
+    .urow { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 14px; padding: 14px 18px; }
+    .urow > div:first-child { grid-column: 1 / -1; }
+    .urow .r { text-align: left; }
+    .lbl-m { display: block; font-size: 10.5px; color: var(--faint); margin-bottom: 2px; }
+  }
+  .quota { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+  .qwin { padding: 16px 18px 18px; border-left: 1px solid var(--line); min-width: 0; }
+  .qwin:first-child { border-left: 0; }
+  .qwin-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--fg-2); }
+  .qwin-hd .prov { display: inline-flex; align-items: center; gap: 7px; font-weight: 500; }
+  .qwin-v { display: flex; align-items: baseline; gap: 8px; margin-top: 8px; }
+  .qwin-v .big { font-family: var(--mono); font-size: 26px; font-weight: 500; letter-spacing: -0.035em; font-variant-numeric: tabular-nums; line-height: 1.1; }
+  .qwin-v .unit { font-size: 12px; color: var(--muted); }
+  .qbar { position: relative; height: 6px; border-radius: 3px; background: var(--surface-3); overflow: hidden; margin-top: 12px; }
+  .qbar i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; transition: width .4s ease; }
+  .qbar.reset i { opacity: .35; }
+  .qticks { display: flex; justify-content: space-between; margin-top: 8px; font-size: 11px; color: var(--muted); gap: 8px; }
+  .qticks .num { color: var(--fg-2); }
+  .quota-foot { padding: 9px 18px; border-top: 1px solid var(--line); font-size: 11px; color: var(--faint); display: flex; gap: 12px; flex-wrap: wrap; justify-content: space-between; }
+  @media (max-width: 640px) { .qwin { border-left: 0; border-top: 1px solid var(--line); } .qwin:first-child { border-top: 0; } }
+  .tok {
+    display: inline-flex; align-items: center; gap: 5px; height: 19px; padding: 0 7px; border-radius: 5px;
+    font-family: var(--mono); font-size: 10.5px; color: var(--fg-2); white-space: nowrap; cursor: default;
+    background: color-mix(in srgb, var(--accent) 9%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+  .tok svg { width: 10px; height: 10px; color: var(--accent); }
+  .tok .o { color: var(--muted); }
+  .empty-state { padding: 28px 18px; text-align: center; color: var(--muted); font-size: 12.5px; }
+  .empty-state b { display: block; color: var(--fg-2); font-weight: 500; margin-bottom: 3px; }
+
+  /* ---------- Repos ---------- */
+  .tabs { display: flex; gap: 2px; flex-wrap: wrap; align-items: center; border-bottom: 1px solid var(--line); margin-bottom: -4px; }
+  .tab {
+    position: relative; border: 0; background: transparent; cursor: pointer;
+    padding: 9px 12px 11px; font-size: 12.5px; font-weight: 500; color: var(--muted);
+    display: inline-flex; align-items: center; gap: 7px;
+  }
+  .tab:hover { color: var(--fg); }
+  .tab .c { font-family: var(--mono); font-size: 10.5px; color: var(--faint); background: var(--surface-2); border: 1px solid var(--line); border-radius: 999px; padding: 0 6px; line-height: 16px; }
+  .tab.active { color: var(--fg); }
+  .tab.active::after { content: ""; position: absolute; left: 10px; right: 10px; bottom: -1px; height: 2px; border-radius: 2px; background: var(--fg); }
+  .tab.active .c { color: var(--fg-2); }
+
+  .repo-hd { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 14px 18px; border-bottom: 1px solid var(--line); }
+  .repo-name { font-family: var(--mono); font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .repo-name .owner { color: var(--muted); font-weight: 400; }
+  .repo-meta { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .lanes { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .lane { border-left: 1px solid var(--line); padding: 12px 12px 14px; min-width: 0; display: flex; flex-direction: column; gap: 8px; min-height: 128px; }
+  .lane:first-child { border-left: 0; }
+  .lane-hd { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; font-weight: 500; color: var(--fg-2); padding: 0 2px 2px; }
+  .lane-hd .t { display: inline-flex; align-items: center; gap: 7px; }
+  .lane-hd .n { font-family: var(--mono); font-size: 11px; color: var(--faint); }
+  .card {
+    background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-md);
+    padding: 9px 10px; display: flex; flex-direction: column; gap: 7px; transition: border-color .15s, background .15s;
+  }
+  .card:hover { border-color: var(--line-2); }
+  .card-title { font-size: 12.5px; font-weight: 500; line-height: 1.4; word-break: break-word; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  .card-title .ref { font-family: var(--mono); color: var(--muted); font-weight: 400; }
+  .card-foot { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+  .card-foot .ts { margin-left: auto; font-size: 10.5px; color: var(--faint); white-space: nowrap; }
+  .none { font-size: 11.5px; color: var(--faint); padding: 10px 2px; border: 1px dashed var(--line); border-radius: var(--r-md); text-align: center; }
+  @media (max-width: 1100px) {
+    .lanes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .lane { border-top: 1px solid var(--line); }
+    .lane:nth-child(-n + 2) { border-top: 0; }
+    .lane:nth-child(2n + 1) { border-left: 0; }
+  }
+  @media (max-width: 620px) {
+    .lanes { grid-template-columns: 1fr; }
+    .lane { border-left: 0; border-top: 1px solid var(--line); min-height: 0; }
+    .lane:first-child { border-top: 0; }
+    .lane:nth-child(2) { border-top: 1px solid var(--line); }
+  }
+  .repo-error { padding: 10px 18px; border-bottom: 1px solid var(--line); color: var(--err); font-size: 12px; font-family: var(--mono); background: color-mix(in srgb, var(--err) 6%, transparent); }
+
+  /* ---------- Bottom analytics ---------- */
+  .grid3 { display: grid; grid-template-columns: 1fr 1fr 1.25fr; gap: 20px; }
+  @media (max-width: 1000px) { .grid3 { grid-template-columns: 1fr 1fr; } .grid3 > :last-child { grid-column: 1 / -1; } }
+  @media (max-width: 640px) { .grid3 { grid-template-columns: 1fr; } }
+  .bars { display: flex; flex-direction: column; gap: 11px; }
+  .bar-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; font-size: 12px; }
+  .bar-row .k { font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-2); }
+  .bar-row .v { font-family: var(--mono); color: var(--muted); }
+  .bar-row .track { grid-column: 1 / -1; height: 4px; border-radius: 2px; background: var(--surface-3); overflow: hidden; }
+  .bar-row .fill { height: 100%; border-radius: 2px; background: var(--ok); }
+  .bar-row .fill.cat { background: var(--accent); }
+  .feed { display: flex; flex-direction: column; max-height: 312px; overflow-y: auto; margin: -6px -18px -16px; }
+  .ev { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 8px 18px; border-top: 1px solid var(--line); font-size: 12px; }
+  .ev:first-child { border-top: 0; }
+  .ev .what { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ev .what b { font-weight: 500; }
+  .ev .what .who { font-family: var(--mono); color: var(--muted); margin-left: 6px; font-size: 11.5px; }
+  .ev .ts { font-size: 11px; color: var(--faint); white-space: nowrap; font-family: var(--mono); }
+  .quiet { font-size: 12px; color: var(--faint); padding: 6px 0; }
+  .foot { text-align: center; font-size: 11px; color: var(--faint); padding-top: 4px; }
+
+  @media (max-width: 640px) {
+    .topbar-inner, .shell { padding-left: 14px; padding-right: 14px; }
+    .shell { gap: 14px; padding-top: 14px; }
+    .panel-hd, .panel-bd, .roles { padding-left: 14px; padding-right: 14px; }
+    .row { grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 10px 14px; }
+    .row-badges { justify-content: flex-start; }
+    .kpi { padding: 13px 14px; }
+    .kpi-v { font-size: 19px; }
+    .hide-sm { display: none !important; }
+  }
+  .skeleton { padding: 80px 0; text-align: center; color: var(--muted); }
 </style>
 </head>
 <body>
-<div class="wrap" id="app">
-  <div class="topbar">
+<header class="topbar">
+  <div class="topbar-inner">
     <div class="brand">
-      <span class="pulse" id="pulse"></span>
-      <div>
-        <h1>Software Factory · Mission Control</h1>
-        <div class="brand-sub" id="subtitle">Loading state…</div>
+      <div class="logo" aria-hidden="true">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2 13V6l4 2.5V6l4 2.5V3h4v10z"/></svg>
+      </div>
+      <div class="brand-text">
+        <div class="brand-title">Software Factory <span class="sep">/</span> <span>Mission Control</span></div>
+        <div class="brand-meta" id="subtitle"><span>Loading state…</span></div>
       </div>
     </div>
     <div class="controls">
-      <span class="meta-pill" id="refresh-pill">snapshot</span>
-      <button class="btn" id="refresh-btn" style="display:none">Refresh</button>
-      <button class="btn" id="theme-btn">Light</button>
+      <div class="live-pill" id="live-pill" title="Auto-refresh status">
+        <span class="pulse idle" id="pulse"></span>
+        <span id="refresh-pill">snapshot</span>
+        <span class="live-track hide-sm" id="live-track" style="display:none"><span class="live-fill" id="live-fill"></span></span>
+      </div>
+      <button class="icon-btn" id="refresh-btn" style="display:none" title="Refresh now (R)" aria-label="Refresh now">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M13.5 2.5v3h-3"/></svg>
+        <span class="hide-sm">Refresh</span>
+      </button>
+      <button class="icon-btn" id="theme-btn" title="Toggle theme (T)" aria-label="Toggle theme">
+        <svg id="theme-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1"/></svg>
+        <span class="hide-sm" id="theme-lbl">Light</span>
+      </button>
     </div>
   </div>
-  <div id="content"></div>
-</div>
+</header>
+<main class="shell" id="app">
+  <div id="content"><div class="skeleton">Loading Mission Control…</div></div>
+</main>
 <script>
 const LIVE_MODE = __LIVE_MODE__;
 const POLL_SECONDS = __POLL_SECONDS__;
 const INITIAL_STATE = __INITIAL_STATE__;
 
+const PALETTE = ["#7c83f7", "#46c38a", "#f0a541", "#5aa9fa", "#e06aa8", "#a787f5", "#3cb8ad", "#e3765b", "#9bb34a", "#c9a227"];
+const PROVIDERS = {
+  claudeagent: "Claude", claude: "Claude", anthropic: "Claude", codex: "Codex", openai: "OpenAI",
+  antigravity: "Antigravity", gemini: "Gemini", google: "Gemini", cursor: "Cursor", opencode: "OpenCode",
+};
+const WINDOW_LABELS = {"24h": "24h", "7d": "7d", "30d": "30d", "all": "All"};
+const SCOPE_LABELS = {"all": "All T3", "factory": "Factory only"};
+
+function store(key, val) {
+  try {
+    if (val === undefined) return window.localStorage.getItem("sf-mc:" + key);
+    window.localStorage.setItem("sf-mc:" + key, val);
+  } catch (e) { /* storage blocked (sandboxed iframe) */ }
+  return null;
+}
+
 let currentState = INITIAL_STATE && INITIAL_STATE.generated_at ? INITIAL_STATE : null;
-let selectedRepo = "ALL";
+let selectedRepo = store("repo") || "ALL";
+let usageScope = store("scope") || "all";
+let usageWindow = store("window") || "24h";
 let countdown = POLL_SECONDS;
-let timerId = null;
+let cycleLen = POLL_SECONDS;
+let modelColors = {};
 
 if (!LIVE_MODE) {
   document.body.classList.add("embedded");
   document.getElementById("theme-btn").style.display = "none";
+} else {
+  const saved = store("theme");
+  if (saved === "light" || saved === "dark") document.documentElement.setAttribute("data-theme", saved);
 }
+syncThemeButton();
 
 function esc(s) {
-  return String(s ?? "").replace(/[&<>"']/g, c => ({
-    "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
-  }[c]));
+  return String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 }
-
 function relTime(iso) {
   if (!iso) return "";
   const ms = Date.now() - Date.parse(iso);
   if (isNaN(ms)) return "";
   const s = Math.max(0, Math.floor(ms / 1000));
-  if (s < 60) return s + "s ago";
+  if (s < 45) return "just now";
   const m = Math.floor(s / 60);
+  if (m < 1) return s + "s ago";
   if (m < 60) return m + "m ago";
   const h = Math.floor(m / 60);
   if (h < 48) return h + "h ago";
   return Math.floor(h / 24) + "d ago";
 }
+function fmtTok(n) {
+  n = Number(n || 0);
+  if (n >= 1e9) return (n / 1e9).toFixed(n >= 1e10 ? 1 : 2) + "B";
+  if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e7 ? 1 : 2) + "M";
+  if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + "k";
+  return String(n);
+}
+function fmtInt(n) { return Number(n || 0).toLocaleString("en-US"); }
+function pct(x, digits = 0) { return x == null ? "—" : (x * 100).toFixed(digits) + "%"; }
+function providerName(p) {
+  const k = String(p || "").toLowerCase();
+  return PROVIDERS[k] || (p ? String(p) : "unknown");
+}
+function hashColor(s) {
+  let h = 0;
+  for (const ch of String(s)) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return PALETTE[h % PALETTE.length];
+}
+function colorFor(model) { return modelColors[model] || hashColor(model); }
+
+function untilText(iso) {
+  const ms = Date.parse(iso) - Date.now();
+  if (isNaN(ms)) return "";
+  if (ms <= 0) return "now";
+  const m = Math.floor(ms / 60000);
+  const d = Math.floor(m / 1440), h = Math.floor((m % 1440) / 60), mm = m % 60;
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${String(mm).padStart(2, "0")}m`;
+  return `${Math.max(1, mm)}m`;
+}
+function quotaTone(used) {
+  if (used == null) return "var(--faint)";
+  if (used >= 90) return "var(--err)";
+  if (used >= 70) return "var(--warn)";
+  return "var(--ok)";
+}
+function tokPill(u) {
+  if (!u || !u.total_tokens) return "";
+  const parts = [`${fmtInt(u.total_tokens)} tokens total`];
+  if (u.worker_tokens) parts.push(`worker ${fmtTok(u.worker_tokens)}`);
+  if (u.review_tokens) parts.push(`reviewer ${fmtTok(u.review_tokens)}`);
+  if (u.other_tokens) parts.push(`other ${fmtTok(u.other_tokens)}`);
+  parts.push(`output ${fmtTok(u.output_tokens)} · reasoning ${fmtTok(u.reasoning_tokens)}`);
+  parts.push(`cache hit ${pct(u.cache_hit_rate, 1)} · ${fmtInt(u.turns)} turns`);
+  if (u.models && u.models.length) parts.push(u.models.join(", "));
+  return `<span class="tok" title="${esc(parts.join("\n"))}"><svg viewBox="0 0 12 12" fill="currentColor"><path d="M6 1l1.4 3.1L10.5 5 7.4 6.4 6 9.5 4.6 6.4 1.5 5l3.1-.9z"/></svg>${fmtTok(u.total_tokens)} <span class="o">· ${fmtTok(u.output_tokens)} out</span></span>`;
+}
+function tickCountdowns() {
+  document.querySelectorAll("[data-until]").forEach(el => {
+    const t = untilText(el.dataset.until);
+    el.textContent = t === "now" ? "resetting…" : "resets in " + t;
+  });
+}
 
 function ciBadge(ci) {
   const c = String(ci || "NONE").toUpperCase();
-  if (c === "SUCCESS") return '<span class="badge b-ok">CI green</span>';
-  if (c === "FAILURE" || c === "ERROR") return '<span class="badge b-err">CI failed</span>';
-  if (c === "PENDING" || c === "EXPECTED") return '<span class="badge b-warn">CI pending</span>';
-  return '<span class="badge b-mut">no CI</span>';
+  if (c === "SUCCESS") return '<span class="badge dotted b-ok">CI passing</span>';
+  if (c === "FAILURE" || c === "ERROR") return '<span class="badge dotted b-err">CI failing</span>';
+  if (c === "PENDING" || c === "EXPECTED") return '<span class="badge dotted b-warn">CI running</span>';
+  return '<span class="badge">no CI</span>';
+}
+function mergeBadge(m) {
+  const v = String(m || "").toUpperCase();
+  if (v === "CONFLICTING") return '<span class="badge b-err">Conflict</span>';
+  if (v === "MERGEABLE") return '<span class="badge">Mergeable</span>';
+  return "";
+}
+
+/* ---------------- Sections ---------------- */
+
+function renderSubtitle(st) {
+  const w = st.watcher || {};
+  const watcher = w.active === true
+    ? '<span><i class="dot ok"></i>watcher active</span>'
+    : (w.active === false ? '<span><i class="dot err"></i>watcher stopped</span>' : "");
+  const last = w.last_dispatch_at ? `<span class="hide-sm">dispatch ${esc(relTime(w.last_dispatch_at))}</span>` : "";
+  document.getElementById("subtitle").innerHTML =
+    `<span class="num">${esc(st.host || "local")}</span>` +
+    `<span>driver <b style="font-weight:500;color:var(--fg-2)">${esc(st.driver || "?")}</b></span>` +
+    `<span class="num hide-sm">v${esc(st.version || "")}</span>` +
+    watcher + last +
+    `<span class="hide-sm">updated ${esc(relTime(st.generated_at) || "now")}</span>`;
+}
+
+function renderKpis(st) {
+  const t = st.totals || {};
+  const tel = st.telemetry || {};
+  const maxW = Math.max(1, st.max_workers || 1);
+  const act = st.active_workers || 0;
+  const gauge = Array.from({length: maxW}, (_, i) => `<i class="${i < act ? "on" : ""}"></i>`).join("");
+  const cyc = tel.median_cycle_minutes;
+  const cycTxt = cyc == null ? "—" : (cyc >= 120 ? (cyc / 60).toFixed(1) + "<small>h</small>" : Math.round(cyc) + "<small>m</small>");
+  const tile = (label, value, foot, tone = "", extra = "") =>
+    `<div class="kpi"><div class="kpi-l">${label}</div><div class="kpi-v ${tone}">${value}</div>${extra}${foot ? `<div class="kpi-f">${foot}</div>` : ""}</div>`;
+  return `<section class="panel"><div class="kpis">
+    ${tile("Active workers", `${act}<small> / ${maxW}</small>`, "", act > 0 ? "tone-warn" : "", `<div class="gauge">${gauge}</div>`)}
+    ${tile("PRs ready", fmtInt(t.pr_open), "awaiting LGTM", (t.pr_open || 0) > 0 ? "tone-info" : "")}
+    ${tile("Blocked", fmtInt(t.blocked), "need your reply", (t.blocked || 0) > 0 ? "tone-err" : "")}
+    ${tile(`Merged · ${tel.window_days || 7}d`, fmtInt(tel.total_merges), `${fmtInt(t.queued)} queued`, (tel.total_merges || 0) > 0 ? "tone-ok" : "")}
+    ${tile("First-pass LGTM", pct(tel.first_pass_lgtm_rate), "no rework needed")}
+    ${tile("Autonomy", pct(tel.autonomy_rate), `${fmtInt(tel.auto_merged_count)} auto-merged`)}
+    ${tile("Median cycle", cycTxt, "claim → merge")}
+    ${tile("Auto-heals", fmtInt(tel.auto_healed_count), "recovered workers")}
+  </div></section>`;
+}
+
+function renderRoles(st) {
+  const m = st.models || {};
+  const roles = [["worker", m.worker], ["complex", m.worker_complex], ["reviewer", m.reviewer], ["retro", m.retro]];
+  return `<section class="panel"><div class="roles">
+    <span class="eyebrow" style="margin-right:4px">Model roles</span>
+    ${roles.map(([k, v]) => `<span class="role"><b>${k}</b><span>${esc(v || "—")}</span></span>`).join("")}
+  </div></section>`;
+}
+
+function renderActions(st) {
+  const acts = st.action_needed || [];
+  if (!acts.length) return "";
+  const rows = acts.map(a => {
+    const isBlk = a.kind === "blocked";
+    const kind = isBlk ? '<span class="badge dotted b-err">Blocked</span>' : '<span class="badge dotted b-info">PR ready</span>';
+    const right = isBlk
+      ? `<span class="sub">${esc(a.detail || "")}</span>`
+      : `${ciBadge(a.ci)}${mergeBadge(a.mergeable)}${a.auto_merge ? '<span class="badge b-ok">Auto-merge</span>' : ""}`;
+    return `<div class="row">
+      ${kind}
+      <a class="row-title" href="${esc(a.url)}" target="_blank" rel="noopener"><span class="ref">${esc(String(a.repo || "").split("/").pop())}#${esc(a.number)}</span>${esc(a.title)}</a>
+      <div class="row-badges">${right}<span class="sub num" style="min-width:56px;text-align:right">${esc(relTime(a.updated_at))}</span></div>
+    </div>`;
+  }).join("");
+  return `<section class="panel action">
+    <div class="panel-hd"><h2 class="h"><span class="dot warn"></span>Action needed <span class="count">${acts.length}</span></h2><span class="sub">Your turn — these are waiting on a human</span></div>
+    <div class="rows">${rows}</div>
+  </section>`;
+}
+
+function renderQuota(st) {
+  const q = st.quota || {};
+  const provs = (q.providers || []).filter(p => (p.windows || []).length);
+  if (!q.available || !provs.length) return "";
+  const cells = [];
+  let observed = "";
+  for (const p of provs) {
+    if (!observed || p.observed_at > observed) observed = p.observed_at;
+    for (const w of p.windows) {
+      const used = w.used_pct;
+      const tone = quotaTone(used);
+      const status = String(w.status || "").toLowerCase();
+      const badge = w.reset
+        ? '<span class="badge b-ok">Reset</span>'
+        : (status && status !== "allowed" ? `<span class="badge dotted b-err">${esc(w.status)}</span>` : `<span class="badge dotted b-ok">OK</span>`);
+      const big = w.reset ? "100" : (w.remaining_pct == null ? "—" : String(Math.round(w.remaining_pct)));
+      const foot = w.reset
+        ? `<span>was <span class="num">${used == null ? "—" : Math.round(used) + "%"}</span> used · window rolled over</span><span>reset ${esc(relTime(w.resets_at))}</span>`
+        : `<span><span class="num">${used == null ? "—" : used.toFixed(used % 1 ? 1 : 0) + "%"}</span> used</span>${w.resets_at ? `<span data-until="${esc(w.resets_at)}" title="${esc(w.resets_at)}">resets in ${esc(untilText(w.resets_at))}</span>` : ""}`;
+      cells.push(`<div class="qwin">
+        <div class="qwin-hd"><span class="prov"><span class="badge">${esc(providerName(p.provider))}</span>${esc(w.label)} window</span>${badge}</div>
+        <div class="qwin-v"><span class="big" style="color:${w.reset ? "var(--fg)" : tone}">${big}${big === "—" ? "" : "%"}</span><span class="unit">remaining</span></div>
+        <div class="qbar ${w.reset ? "reset" : ""}"><i style="width:${w.reset ? 0 : Math.max(used || 0, used ? 1 : 0)}%;background:${tone}"></i></div>
+        <div class="qticks">${foot}</div>
+      </div>`);
+    }
+  }
+  const overage = provs.filter(p => p.is_using_overage).map(p => providerName(p.provider));
+  return `<section class="panel">
+    <div class="panel-hd"><div><h2 class="h">Subscription quota</h2><div class="sub">Rolling rate-limit windows reported by the provider</div></div>
+      ${overage.length ? `<span class="badge dotted b-warn">Using overage · ${esc(overage.join(", "))}</span>` : ""}</div>
+    <div class="quota">${cells.join("")}</div>
+    <div class="quota-foot"><span>Read from local T3 provider logs · 0 tokens, 0 API calls</span><span>as of ${esc(relTime(observed) || "—")}</span></div>
+  </section>`;
+}
+
+function assignModelColors(usage) {
+  const ref = (((usage.windows || {}).all || {}).all || {}).models || [];
+  ref.forEach((m, i) => { if (!modelColors[m.model]) modelColors[m.model] = PALETTE[i % PALETTE.length]; });
+}
+
+function renderUsage(st) {
+  const usage = st.model_usage || {};
+  const seg = (name, cur, opts, labels) =>
+    `<div class="seg" role="group" aria-label="${name}">${opts.map(o =>
+      `<button type="button" data-${name}="${esc(o)}" aria-pressed="${o === cur}">${esc(labels[o] || o)}</button>`).join("")}</div>`;
+  const windows = usage.window_keys || ["24h", "7d", "30d", "all"];
+  const scopes = usage.scope_keys || ["all", "factory"];
+  if (!windows.includes(usageWindow)) usageWindow = windows[0];
+  if (!scopes.includes(usageScope)) usageScope = scopes[0];
+  const hd = `<div class="panel-hd">
+      <div><h2 class="h">Model usage</h2><div class="sub">Per-model tokens from local T3 Code state · zero LLM cost</div></div>
+      <div class="seg-group">${seg("scope", usageScope, scopes, SCOPE_LABELS)}${seg("window", usageWindow, windows, WINDOW_LABELS)}</div>
+    </div>`;
+  if (!usage.available) {
+    return `<section class="panel">${hd}<div class="empty-state"><b>Usage data unavailable</b>${esc(usage.reason || "No T3 usage data in this snapshot.")}</div></section>`;
+  }
+  assignModelColors(usage);
+  const data = ((usage.windows || {})[usageWindow] || {})[usageScope] || {models: [], totals: {}};
+  const models = data.models || [];
+  const tot = data.totals || {};
+  const summary = `<div class="usage-summary">
+    <div><div class="l">Total tokens</div><div class="v">${fmtTok(tot.total_tokens)}</div></div>
+    <div><div class="l">Turns</div><div class="v">${fmtInt(tot.turns)}</div></div>
+    <div><div class="l">Threads</div><div class="v">${fmtInt(tot.threads)}</div></div>
+    <div><div class="l">Cache hit</div><div class="v tone-ok">${pct(tot.cache_hit_rate, 1)}</div></div>
+    <div><div class="l">Output</div><div class="v">${fmtTok(tot.output_tokens)}</div></div>
+    <div><div class="l">Reasoning</div><div class="v">${fmtTok(tot.reasoning_tokens)}</div></div>
+    <div title="${usage.pr_sample ? `Mean worker + reviewer tokens across ${usage.pr_sample} reviewed factory issues (all time)` : "No reviewed factory issues yet"}"><div class="l">Avg tokens / PR</div><div class="v">${usage.avg_tokens_per_pr != null ? fmtTok(usage.avg_tokens_per_pr) : "—"}</div></div>
+  </div>`;
+  if (!models.length) {
+    return `<section class="panel">${hd}${summary}<div class="empty-state"><b>No turns in this window</b>Try a wider window or switch scope.</div></section>`;
+  }
+  const totalTok = Math.max(1, tot.total_tokens || 0);
+  const maxTok = Math.max(1, ...models.map(m => m.total_tokens || 0));
+  const shareBar = `<div class="share">
+    <div class="share-bar">${models.map(m =>
+      `<i style="width:${((m.total_tokens || 0) / totalTok * 100).toFixed(2)}%;background:${colorFor(m.model)}" title="${esc(m.model)} · ${fmtTok(m.total_tokens)}"></i>`).join("")}</div>
+    <div class="legend">${models.map(m =>
+      `<span><i style="background:${colorFor(m.model)}"></i>${esc(m.model)} <em>${pct((m.total_tokens || 0) / totalTok)}</em></span>`).join("")}</div>
+  </div>`;
+  const head = `<div class="urow head"><div>Model</div><div>Turns</div><div>Threads</div><div>Total</div><div>Input · cached</div><div>Output</div><div>Reasoning</div><div>Last used</div></div>`;
+  const rows = models.map(m => {
+    const c = colorFor(m.model);
+    const inp = m.input_tokens || 0;
+    const cached = m.cached_input_tokens || 0;
+    const created = m.cache_creation_tokens || 0;
+    const fresh = Math.max(0, inp - cached - created);
+    const seg3 = inp > 0
+      ? `<div class="split" title="cached ${fmtTok(cached)} · cache write ${fmtTok(created)} · uncached ${fmtTok(fresh)}">
+          <i style="width:${(cached / inp * 100).toFixed(2)}%;background:var(--ok)"></i>
+          <i style="width:${(created / inp * 100).toFixed(2)}%;background:var(--warn)"></i>
+          <i style="width:${(fresh / inp * 100).toFixed(2)}%;background:var(--faint)"></i></div>`
+      : "";
+    const other = (m.other_input_tokens || 0) + (m.other_output_tokens || 0);
+    return `<div class="urow">
+      <div class="mname"><span class="sw" style="background:${c}"></span><div style="min-width:0">
+        <div class="nm" title="${esc(m.model)}">${esc(m.model)}</div>
+        <div class="meta"><span class="badge">${esc(providerName(m.provider))}</span>${other ? `<span class="cell-sub" title="sub-agent / auxiliary usage">+${fmtTok(other)} aux</span>` : ""}</div>
+      </div></div>
+      <div class="r"><span class="lbl-m">Turns</span><div class="cell-main">${fmtInt(m.turns)}</div></div>
+      <div class="r"><span class="lbl-m">Threads</span><div class="cell-main">${fmtInt(m.threads)}</div></div>
+      <div class="r"><span class="lbl-m">Total</span><div class="cell-main">${fmtTok(m.total_tokens)}</div>
+        <div class="mini"><i style="width:${((m.total_tokens || 0) / maxTok * 100).toFixed(2)}%;background:${c}"></i></div></div>
+      <div class="r"><span class="lbl-m">Input · cached</span><div class="cell-main">${fmtTok(inp)} <span class="faint">·</span> <span class="tone-ok">${pct(m.cache_hit_rate)}</span></div>${seg3}</div>
+      <div class="r"><span class="lbl-m">Output</span><div class="cell-main">${fmtTok(m.output_tokens)}</div></div>
+      <div class="r"><span class="lbl-m">Reasoning</span><div class="cell-main">${fmtTok(m.reasoning_tokens)}</div></div>
+      <div class="r"><span class="lbl-m">Last used</span><div class="cell-main muted" style="font-size:11.5px">${esc(relTime(m.last_used_at) || "—")}</div></div>
+    </div>`;
+  }).join("");
+  return `<section class="panel">${hd}${summary}${shareBar}<div class="utable">${head}${rows}</div></section>`;
+}
+
+function card(item, cls, title, foot) {
+  return `<div class="card ${cls}"><a class="card-title" href="${esc(item.href)}" target="_blank" rel="noopener">${title}</a><div class="card-foot">${foot}</div></div>`;
+}
+function lane(name, tone, items, fn) {
+  const arr = items || [];
+  return `<div class="lane">
+    <div class="lane-hd"><span class="t"><span class="dot ${tone}"></span>${name}</span><span class="n">${arr.length}</span></div>
+    ${arr.length ? arr.map(fn).join("") : '<div class="none">Empty</div>'}
+  </div>`;
+}
+
+function renderRepos(st) {
+  const repos = st.repos || [];
+  if (!repos.length) {
+    return `<section class="panel"><div class="empty-state"><b>No repos onboarded</b>Run <span class="num">factory onboard owner/repo</span> to add one.</div></section>`;
+  }
+  if (selectedRepo !== "ALL" && !repos.some(r => r.name === selectedRepo)) selectedRepo = "ALL";
+  const activeOf = r => (r.counts.queued + r.counts.in_progress + r.counts.blocked + r.counts.pr_open);
+  const tabs = `<nav class="tabs" role="tablist">
+    <button class="tab ${selectedRepo === "ALL" ? "active" : ""}" data-repo="ALL" role="tab">All repos <span class="c">${repos.length}</span></button>
+    ${repos.map(r => `<button class="tab ${selectedRepo === r.name ? "active" : ""}" data-repo="${esc(r.name)}" role="tab" title="${esc(r.name)}">${esc(r.short_name || r.name)} <span class="c">${activeOf(r)}</span></button>`).join("")}
+  </nav>`;
+  const visible = selectedRepo === "ALL" ? repos : repos.filter(r => r.name === selectedRepo);
+  const ref = n => `<span class="ref">#${esc(n)}</span> `;
+  const cards = visible.map(r => {
+    const [owner, name] = r.name.includes("/") ? [r.name.split("/")[0] + "/", r.name.split("/").slice(1).join("/")] : ["", r.name];
+    const authors = (r.allowed_authors && r.allowed_authors.length) ? `authors: ${r.allowed_authors.join(", ")}` : "owner only";
+    return `<section class="panel">
+      <div class="repo-hd">
+        <a class="repo-name" href="https://github.com/${esc(r.name)}" target="_blank" rel="noopener"><span><span class="owner">${esc(owner)}</span>${esc(name)}</span></a>
+        <div class="repo-meta">
+          <span class="badge b-mono">${esc(r.base_branch)}</span>
+          <span class="badge">${esc(r.merge_method)}</span>
+          ${r.auto_merge_on_lgtm ? '<span class="badge b-ok">auto-merge on LGTM</span>' : ""}
+          <span class="badge hide-sm">${esc(authors)}</span>
+        </div>
+      </div>
+      ${r.error ? `<div class="repo-error">${esc(r.error)}</div>` : ""}
+      <div class="lanes">
+        ${lane("Queued", "", r.queued, it => card({href: it.url}, "", ref(it.number) + esc(it.title),
+          `${it.urgent ? '<span class="badge b-err">Urgent</span>' : ""}${it.complex ? '<span class="badge b-purp">Complex</span>' : ""}${it.auto_merge ? '<span class="badge b-ok">Auto</span>' : ""}<span class="ts">${esc(relTime(it.created_at))}</span>`))}
+        ${lane("In progress", "warn", r.in_progress, it => {
+          const w = it.worker;
+          const state = w ? `<span class="badge dotted ${w.settled ? "" : "b-warn"}">${esc(w.state)}</span>` : "";
+          const link = w && w.link ? `<a class="badge b-info" href="${esc(w.link)}" target="_blank" rel="noopener">Thread ↗</a>` : "";
+          return card({href: it.url}, "", ref(it.number) + esc(it.title),
+            `<span class="badge b-mono">${esc(it.model)}</span>${state}${link}${tokPill(it.token_usage)}<span class="ts">${esc(relTime(it.updated_at))}</span>`);
+        })}
+        ${lane("Blocked", "err", r.blocked, it => card({href: it.url}, "", ref(it.number) + esc(it.title),
+          `<span class="badge b-err">Needs reply</span>${tokPill(it.token_usage)}<span class="ts">${esc(relTime(it.updated_at))}</span>`))}
+        ${lane("PR open", "info", r.pr_open, it => {
+          const pr = it.pr || {};
+          return card({href: pr.url || it.url}, "", `<span class="ref">PR #${esc(pr.number || "?")}</span> ` + esc(pr.title || it.title),
+            `${ciBadge(pr.ci)}${mergeBadge(pr.mergeable)}${it.auto_merge ? '<span class="badge b-ok">Auto</span>' : ""}${tokPill(it.token_usage)}<span class="ts">#${esc(it.number)}</span>`);
+        })}
+        ${lane("Recently merged", "ok", r.merged, it => card({href: it.url}, "", `<span class="ref">PR #${esc(it.number)}</span> ` + esc(it.title),
+          `<span class="badge dotted b-ok">Merged</span>${tokPill(it.token_usage)}<span class="ts">${esc(relTime(it.merged_at))}</span>`))}
+      </div>
+    </section>`;
+  }).join("");
+  return tabs + cards;
+}
+
+function barList(entries, cls, emptyText, labelFn) {
+  if (!entries.length) return `<div class="quiet">${emptyText}</div>`;
+  const max = Math.max(1, ...entries.map(e => e[1]));
+  return `<div class="bars">${entries.sort((a, b) => b[1] - a[1]).map(([k, v]) => `
+    <div class="bar-row"><span class="k" title="${esc(k)}">${esc(labelFn ? labelFn(k) : k)}</span><span class="v">${fmtInt(v)}</span>
+      <div class="track"><div class="fill ${cls}" style="width:${(v / max * 100).toFixed(1)}%"></div></div></div>`).join("")}</div>`;
+}
+
+function eventTone(name) {
+  const n = String(name || "");
+  if (/merged|lgtm|approved|healed|done/.test(n)) return "ok";
+  if (/fail|error|blocked|cancel|stale/.test(n)) return "err";
+  if (/claim|launch|dispatch|start|review/.test(n)) return "warn";
+  return "";
+}
+
+function renderBottom(st) {
+  const tel = st.telemetry || {};
+  const events = st.recent_events || [];
+  const feed = events.length
+    ? events.map(ev => {
+        const who = ev.repo ? `${String(ev.repo).split("/").pop()}${ev.issue ? "#" + ev.issue : ""}` : "";
+        const extra = ev.verdict ? ` · ${ev.verdict}` : (ev.kind ? ` · ${ev.kind}` : (ev.command ? ` · /${ev.command}` : ""));
+        return `<div class="ev"><span class="dot ${eventTone(ev.event)}"></span><span class="what"><b>${esc(String(ev.event || "").replace(/_/g, " "))}</b><span class="who">${esc(who)}${esc(extra)}</span></span><span class="ts">${esc(relTime(ev.ts))}</span></div>`;
+      }).join("")
+    : '<div class="quiet" style="padding:12px 18px">No telemetry events yet.</div>';
+  return `<div class="grid3">
+    <section class="panel"><div class="panel-hd"><h2 class="h">Merges by repo</h2><span class="sub">${tel.window_days || 7}d</span></div>
+      <div class="panel-bd">${barList(Object.entries(tel.per_repo_merges || {}), "", "No merges in this window yet.", k => k.split("/").pop())}</div></section>
+    <section class="panel"><div class="panel-hd"><h2 class="h">Reviewer catches</h2><span class="sub">by category</span></div>
+      <div class="panel-bd">${barList(Object.entries(tel.reviewer_categories || {}), "cat", "No reviewer findings in this window.")}</div></section>
+    <section class="panel"><div class="panel-hd"><h2 class="h">Recent events</h2><span class="sub">${events.length} latest</span></div>
+      <div class="panel-bd"><div class="feed">${feed}</div></div></section>
+  </div>`;
 }
 
 function render(st) {
   if (!st) return;
   currentState = st;
-  const t = st.totals || {};
-  const tel = st.telemetry || {};
-  const models = st.models || {};
-  const wState = st.watcher || {};
-
-  document.getElementById("subtitle").textContent =
-    `${st.host || "local"} · driver:${st.driver || "t3"} · v${st.version || ""} · updated ${relTime(st.generated_at) || "now"}` +
-    (wState.active === true ? " · watcher active" : (wState.active === false ? " · watcher stopped" : ""));
-
-  const slotsHtml = Array.from({length: st.max_workers || 3}, (_, i) =>
-    `<div class="slot ${i < (st.active_workers || 0) ? "on" : ""}"></div>`
-  ).join("");
-
-  const fpRate = tel.first_pass_lgtm_rate != null ? Math.round(tel.first_pass_lgtm_rate * 100) + "%" : "n/a";
-  const autoRate = tel.autonomy_rate != null ? Math.round(tel.autonomy_rate * 100) + "%" : "n/a";
-  const cyc = tel.median_cycle_minutes != null ? tel.median_cycle_minutes + "m" : "n/a";
-
-  let html = `
-    <div class="kpi-grid">
-      <div class="kpi">
-        <div class="kpi-v" style="color:var(--warn)">${st.active_workers || 0} / ${st.max_workers || 3}</div>
-        <div class="kpi-l">Active Workers</div>
-        <div class="slots">${slotsHtml}</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-v" style="color:var(--info-c)">${t.pr_open || 0}</div>
-        <div class="kpi-l">PRs Ready for LGTM</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-v" style="color:${(t.blocked || 0) > 0 ? "var(--err)" : "var(--fg)"}">${t.blocked || 0}</div>
-        <div class="kpi-l">Blocked Questions</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-v" style="color:var(--ok)">${tel.total_merges || 0}</div>
-        <div class="kpi-l">Merged (${tel.window_days || 7}d)</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-v">${fpRate}</div>
-        <div class="kpi-l">First-Pass LGTM · Auto ${autoRate}</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-v">${cyc}</div>
-        <div class="kpi-l">Median Cycle · Heals ${tel.auto_healed_count || 0}</div>
-      </div>
-    </div>
-
-    <div class="models-bar">
-      <span class="models-lbl">Models</span>
-      <span class="mchip"><b>worker</b>${esc(models.worker)}</span>
-      <span class="mchip"><b>complex</b>${esc(models.worker_complex)}</span>
-      <span class="mchip"><b>reviewer</b>${esc(models.reviewer)}</span>
-      <span class="mchip"><b>retro</b>${esc(models.retro)}</span>
-    </div>
-  `;
-
-  if (st.action_needed && st.action_needed.length > 0) {
-    html += `<div class="action-box">
-      <div class="sec-hd"><h3 class="sec-title">Action Needed (${st.action_needed.length})</h3></div>
-      <div class="action-list">` +
-      st.action_needed.map(a => {
-        const badge = a.kind === "blocked"
-          ? '<span class="badge b-err">BLOCKED</span>'
-          : '<span class="badge b-info">PR READY</span> ' + ciBadge(a.ci);
-        const extra = a.mergeable === "CONFLICTING" ? ' <span class="badge b-warn">CONFLICT</span>' : "";
-        return `<div class="action-item">
-          <div>${badge}${extra} <a href="${esc(a.url)}" target="_blank" rel="noopener"><b>${esc(a.repo)}#${esc(a.number)}</b> ${esc(a.title)}</a></div>
-          <span class="brand-sub">${relTime(a.updated_at)}</span>
-        </div>`;
-      }).join("") +
-      `</div></div>`;
-  }
-
-  const repos = st.repos || [];
-  html += `<div class="tabs">
-    <button class="tab ${selectedRepo === "ALL" ? "active" : ""}" data-repo="ALL">All Repos (${repos.length})</button>` +
-    repos.map(r => {
-      const active = (r.counts.queued + r.counts.in_progress + r.counts.blocked + r.counts.pr_open);
-      return `<button class="tab ${selectedRepo === r.name ? "active" : ""}" data-repo="${esc(r.name)}">${esc(r.short_name)} (${active})</button>`;
-    }).join("") +
-  `</div>`;
-
-  const visibleRepos = selectedRepo === "ALL" ? repos : repos.filter(r => r.name === selectedRepo);
-  for (const r of visibleRepos) {
-    const authors = (r.allowed_authors && r.allowed_authors.length) ? `authors:${r.allowed_authors.join(",")}` : "owner-only";
-    html += `<div class="repo-card">
-      <div class="repo-head">
-        <div class="repo-name">${esc(r.name)}</div>
-        <div class="repo-meta">
-          <span>base:${esc(r.base_branch)}</span>
-          <span>merge:${esc(r.merge_method)}</span>
-          <span>${esc(authors)}</span>
-          ${r.error ? `<span class="badge b-err">${esc(r.error)}</span>` : ""}
-        </div>
-      </div>
-      <div class="lanes">
-        ${renderLane("Queued", r.queued, "que", item => `
-          <div class="card-title"><a href="${esc(item.url)}" target="_blank" rel="noopener">#${item.number} ${esc(item.title)}</a></div>
-          <div class="card-sub">
-            ${item.urgent ? '<span class="badge b-err">URGENT</span>' : ""}
-            ${item.complex ? '<span class="badge b-purp">COMPLEX</span>' : ""}
-            ${item.auto_merge ? '<span class="badge b-ok">AUTO-MERGE</span>' : ""}
-            <span>${relTime(item.created_at)}</span>
-          </div>
-        `)}
-        ${renderLane("In Progress", r.in_progress, "run", item => {
-          const w = item.worker;
-          const tLink = w && w.link ? `<a class="badge b-info" href="${esc(w.link)}" target="_blank" rel="noopener">Thread ↗</a>` : "";
-          const wState = w ? `<span class="badge b-warn">${esc(w.state)}</span>` : "";
-          return `
-            <div class="card-title"><a href="${esc(item.url)}" target="_blank" rel="noopener">#${item.number} ${esc(item.title)}</a></div>
-            <div class="card-sub">
-              <span class="badge b-mut">${esc(item.model)}</span>
-              ${wState} ${tLink}
-              <span>${relTime(item.updated_at)}</span>
-            </div>
-          `;
-        })}
-        ${renderLane("Blocked", r.blocked, "blk", item => `
-          <div class="card-title"><a href="${esc(item.url)}" target="_blank" rel="noopener">#${item.number} ${esc(item.title)}</a></div>
-          <div class="card-sub"><span class="badge b-err">needs reply</span><span>${relTime(item.updated_at)}</span></div>
-        `)}
-        ${renderLane("PR Open", r.pr_open, "pr", item => {
-          const pr = item.pr || {};
-          const url = pr.url || item.url;
-          const conflict = pr.mergeable === "CONFLICTING" ? '<span class="badge b-err">CONFLICT</span>' : "";
-          return `
-            <div class="card-title"><a href="${esc(url)}" target="_blank" rel="noopener">PR #${esc(pr.number || "?")} ${esc(pr.title || item.title)}</a></div>
-            <div class="card-sub">
-              ${ciBadge(pr.ci)} ${conflict}
-              ${item.auto_merge ? '<span class="badge b-ok">AUTO</span>' : ""}
-              <span>issue #${item.number}</span>
-            </div>
-          `;
-        })}
-        ${renderLane("Recently Merged", r.merged, "ok", item => `
-          <div class="card-title"><a href="${esc(item.url)}" target="_blank" rel="noopener">PR #${esc(item.number)} ${esc(item.title)}</a></div>
-          <div class="card-sub"><span class="badge b-ok">merged</span><span>${relTime(item.merged_at)}</span></div>
-        `)}
-      </div>
-    </div>`;
-  }
-
-  // Analytics & Recent Events
-  const perRepo = tel.per_repo_merges || {};
-  const maxMerges = Math.max(1, ...Object.values(perRepo));
-  const repoBars = Object.entries(perRepo).length
-    ? Object.entries(perRepo).map(([name, cnt]) => `
-        <div class="bar-row">
-          <span style="font-family:var(--mono);overflow:hidden;text-overflow:ellipsis">${esc(name.split("/").pop())}</span>
-          <div class="bar-track"><div class="bar-fill" style="width:${Math.round(cnt / maxMerges * 100)}%"></div></div>
-          <span style="font-family:var(--mono);text-align:right">${cnt}</span>
-        </div>`).join("")
-    : '<div class="empty">No merges recorded in window yet.</div>';
-
-  const revCats = tel.reviewer_categories || {};
-  const maxCats = Math.max(1, ...Object.values(revCats));
-  const catBars = Object.entries(revCats).length
-    ? Object.entries(revCats).map(([cat, cnt]) => `
-        <div class="bar-row">
-          <span style="font-family:var(--mono)">${esc(cat)}</span>
-          <div class="bar-track"><div class="bar-fill cat" style="width:${Math.round(cnt / maxCats * 100)}%"></div></div>
-          <span style="font-family:var(--mono);text-align:right">${cnt}</span>
-        </div>`).join("")
-    : '<div class="empty">Zero reviewer findings in window.</div>';
-
-  const events = st.recent_events || [];
-  const feedHtml = events.length
-    ? events.map(ev => {
-        const who = ev.repo ? `${ev.repo.split("/").pop()}${ev.issue ? "#" + ev.issue : ""}` : "";
-        const extra = ev.verdict ? ` (${ev.verdict})` : (ev.kind ? ` (${ev.kind})` : (ev.command ? ` (/${ev.command})` : ""));
-        return `<div class="ev"><span><b>${esc(ev.event)}</b> ${esc(who)}${esc(extra)}</span><span class="ev-ts">${relTime(ev.ts)}</span></div>`;
-      }).join("")
-    : '<div class="empty">No telemetry events yet.</div>';
-
-  html += `
-    <div class="bottom">
-      <div class="panel">
-        <div class="sec-hd"><h3 class="sec-title">Merges by Repo (${tel.window_days || 7}d)</h3></div>
-        ${repoBars}
-        <div class="sec-hd" style="margin-top:14px"><h3 class="sec-title">Reviewer Catch Categories</h3></div>
-        ${catBars}
-      </div>
-      <div class="panel">
-        <div class="sec-hd"><h3 class="sec-title">Recent Factory Events</h3></div>
-        <div class="feed">${feedHtml}</div>
-      </div>
-    </div>
-  `;
-
-  document.getElementById("content").innerHTML = html;
-  document.querySelectorAll(".tab").forEach(btn => {
-    btn.addEventListener("click", () => {
-      selectedRepo = btn.dataset.repo;
-      render(currentState);
-    });
-  });
+  renderSubtitle(st);
+  document.getElementById("content").innerHTML = [
+    renderKpis(st),
+    renderActions(st),
+    renderQuota(st),
+    renderUsage(st),
+    renderRoles(st),
+    renderRepos(st),
+    renderBottom(st),
+    `<div class="foot">software-factory v${esc(st.version || "")} · generated ${esc(st.generated_at || "")}</div>`,
+  ].join("");
+  tickCountdowns();
 }
 
-function renderLane(title, items, cls, cardFn) {
-  const arr = items || [];
-  const body = arr.length
-    ? arr.map(item => `<div class="card ${cls}">${cardFn(item)}</div>`).join("")
-    : '<div class="empty">none</div>';
-  return `<div class="lane">
-    <div class="lane-hd"><span>${title}</span><span class="lane-cnt">${arr.length}</span></div>
-    ${body}
-  </div>`;
+/* ---------------- Interaction ---------------- */
+
+document.getElementById("content").addEventListener("click", ev => {
+  const el = ev.target.closest("[data-repo],[data-scope],[data-window]");
+  if (!el) return;
+  if (el.dataset.repo !== undefined) { selectedRepo = el.dataset.repo; store("repo", selectedRepo); }
+  if (el.dataset.scope !== undefined) { usageScope = el.dataset.scope; store("scope", usageScope); }
+  if (el.dataset.window !== undefined) { usageWindow = el.dataset.window; store("window", usageWindow); }
+  render(currentState);
+});
+
+function syncThemeButton() {
+  const dark = document.documentElement.getAttribute("data-theme") !== "light";
+  document.getElementById("theme-lbl").textContent = dark ? "Light" : "Dark";
+  document.getElementById("theme-ico").innerHTML = dark
+    ? '<circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1"/>'
+    : '<path d="M13.5 9.5A5.5 5.5 0 0 1 6.5 2.5a5.5 5.5 0 1 0 7 7z"/>';
+}
+function toggleTheme() {
+  const root = document.documentElement;
+  const next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
+  root.setAttribute("data-theme", next);
+  store("theme", next);
+  syncThemeButton();
+}
+document.getElementById("theme-btn").addEventListener("click", toggleTheme);
+
+function setPill(text, frac) {
+  document.getElementById("refresh-pill").textContent = text;
+  const fill = document.getElementById("live-fill");
+  if (fill && frac != null) fill.style.width = Math.max(0, Math.min(1, frac)) * 100 + "%";
 }
 
+let inFlight = false;
 async function fetchLive(force = false) {
-  const pill = document.getElementById("refresh-pill");
+  if (inFlight) return;
+  inFlight = true;
   const pulse = document.getElementById("pulse");
-  pill.textContent = "syncing…";
+  const rbtn = document.getElementById("refresh-btn");
+  rbtn.classList.add("spin");
+  setPill("syncing…", 0);
   try {
     const base = window.location.pathname.replace(/\/index\.html$/, "").replace(/\/+$/, "");
     const resp = await fetch(base + "/api/state" + (force ? "?refresh=1" : ""), {cache: "no-store"});
     if (!resp.ok) throw new Error("HTTP " + resp.status);
     const data = await resp.json();
-    pulse.classList.remove("err");
+    if (data && data.error) throw new Error(data.error);
+    pulse.classList.remove("err", "idle");
     render(data);
-    const busy = (data.totals && (data.totals.in_progress > 0 || data.totals.queued > 0));
+    const busy = data.totals && (data.totals.in_progress > 0 || data.totals.queued > 0);
     countdown = busy ? POLL_SECONDS : Math.max(POLL_SECONDS * 2, 30);
-    pill.textContent = `next in ${countdown}s`;
+    cycleLen = countdown;
+    setPill(`Live · ${countdown}s`, 1);
   } catch (e) {
     pulse.classList.add("err");
-    pill.textContent = "offline · retrying";
     countdown = POLL_SECONDS;
+    cycleLen = countdown;
+    setPill("Offline · retrying", 0);
+  } finally {
+    inFlight = false;
+    rbtn.classList.remove("spin");
   }
 }
 
-document.getElementById("theme-btn").addEventListener("click", () => {
-  const root = document.documentElement;
-  const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
-  root.setAttribute("data-theme", next);
-  document.getElementById("theme-btn").textContent = next === "dark" ? "Light" : "Dark";
-});
-
 if (LIVE_MODE) {
   const rbtn = document.getElementById("refresh-btn");
-  rbtn.style.display = "inline-block";
+  rbtn.style.display = "inline-flex";
+  document.getElementById("live-track").style.display = "";
   rbtn.addEventListener("click", () => fetchLive(true));
-  fetchLive(false);
-  timerId = setInterval(() => {
-    if (document.hidden) {
-      document.getElementById("refresh-pill").textContent = "paused (tab hidden)";
-      return;
-    }
-    countdown -= 1;
-    if (countdown <= 0) {
-      fetchLive(false);
-    } else {
-      document.getElementById("refresh-pill").textContent = `next in ${countdown}s`;
-    }
-  }, 1000);
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) fetchLive(false);
+  document.addEventListener("keydown", e => {
+    if (e.metaKey || e.ctrlKey || e.altKey || /input|textarea|select/i.test((e.target && e.target.tagName) || "")) return;
+    if (e.key === "r") fetchLive(true);
+    if (e.key === "t") toggleTheme();
   });
+  fetchLive(false);
+  setInterval(() => {
+    if (inFlight) return;
+    if (document.hidden) { setPill("Paused · tab hidden", null); return; }
+    countdown -= 1;
+    if (countdown % 15 === 0) tickCountdowns();
+    if (countdown <= 0) fetchLive(false);
+    else setPill(`Live · ${countdown}s`, countdown / Math.max(1, cycleLen));
+  }, 1000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) fetchLive(false); });
 } else if (currentState) {
+  setInterval(tickCountdowns, 30000);
+  setPill("Snapshot · " + (relTime(currentState.generated_at) || "now"), null);
   render(currentState);
+} else {
+  document.getElementById("content").innerHTML = '<div class="skeleton">No state embedded in this snapshot.</div>';
 }
 </script>
 </body>
