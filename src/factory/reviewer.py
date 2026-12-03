@@ -62,28 +62,29 @@ def run_review(
     files, added, deleted = compute_diff_stats(cwd, base_ref)
     total_changed = added + deleted
 
+    def skipped(reason: str, summary: str) -> ReviewResult:
+        if telemetry is not None:
+            telemetry.record(
+                "reviewer_verdict",
+                repo=repo.name if repo else "",
+                issue=issue_num,
+                verdict="skipped",
+                reason=reason,
+                changed_lines=total_changed,
+            )
+        return ReviewResult(verdict="clean", summary=summary, skipped=True)
+
     if not config.review.enabled and not force:
-        return ReviewResult(
-            verdict="clean",
-            summary="Independent review is disabled in config.",
-            skipped=True,
-        )
+        return skipped("disabled", "Independent review is disabled in config.")
 
     if total_changed == 0:
-        return ReviewResult(
-            verdict="clean",
-            summary=f"No changes against {base_ref}.",
-            skipped=True,
-        )
+        return skipped("no_changes", f"No changes against {base_ref}.")
 
     if not force and total_changed <= config.review.skip_max_lines:
-        return ReviewResult(
-            verdict="clean",
-            summary=(
-                f"Skipped independent review: diff is {total_changed} lines "
-                f"(<= skip_max_lines={config.review.skip_max_lines})."
-            ),
-            skipped=True,
+        return skipped(
+            "small_diff",
+            f"Skipped independent review: diff is {total_changed} lines "
+            f"(<= skip_max_lines={config.review.skip_max_lines}).",
         )
 
     diff_res = subprocess.run(

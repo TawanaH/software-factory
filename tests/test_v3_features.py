@@ -349,12 +349,49 @@ class TestV3Features(unittest.TestCase):
                 {"id": 2, "user": {"login": "tawana"}, "body": "🏭 Auto-heal (1/2): detected merge conflicts against `main`; waking worker.", "created_at": "2026-12-01T11:10:00Z"},
             ]
 
-            d = Dispatcher(cfg, [repo], gh, drv, telemetry=TelemetryStore(state), now_fn=lambda: now)
+            tel = TelemetryStore(state)
+            tel.record("reviewer_verdict", repo="acme/app", issue=1, verdict="clean")
+            d = Dispatcher(cfg, [repo], gh, drv, telemetry=tel, now_fn=lambda: now)
             d.run()
             self.assertIn(("acme/app", 10, "squash", "sha1"), gh.merged)
             self.assertIn(("acme/app", 30, "squash", "sha3-rebased"), gh.merged)
             self.assertNotIn(("acme/app", 20, "squash", "sha2"), gh.merged)
             self.assertTrue(any(p == 20 and "Not auto-merging" in b for _, p, b in gh.pr_comments_posted))
+
+    def test_auto_merge_needs_a_recorded_review_not_pr_text(self) -> None:
+        cases = [
+            ("no verdict recorded", [], False),
+            ("latest verdict is revise", ["clean", "revise"], False),
+            ("reviewer skipped a small diff", ["skipped"], True),
+            ("revised then clean", ["revise", "clean"], True),
+        ]
+        for name, verdicts, should_merge in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp)
+                repo = RepoConfig(name="acme/app", file_path=state / "app.md")
+                gh = MultiRepoMockGH()
+                gh.issues_by_repo_label[("acme/app", "factory:pr-open")] = [
+                    {"number": 1, "labels": [{"name": "factory:pr-open"}, {"name": "factory:auto-merge"}]},
+                ]
+                gh.prs_by_repo["acme/app"] = [
+                    {
+                        "number": 10,
+                        "state": "OPEN",
+                        "headRefName": "factory/issue-1",
+                        "baseRefName": "main",
+                        "mergeable": "MERGEABLE",
+                        "body": "Independent review: skipped",
+                        "files": [{"path": "src/util.py"}],
+                        "statusCheckRollup": [{"conclusion": "SUCCESS", "status": "COMPLETED"}],
+                        "commits": [{"oid": "sha1", "committedDate": "2026-12-01T11:00:00Z"}],
+                    }
+                ]
+                tel = TelemetryStore(state)
+                for verdict in verdicts:
+                    tel.record("reviewer_verdict", repo="acme/app", issue=1, verdict=verdict)
+                Dispatcher(FactoryConfig(), [repo], gh, MultiRepoMockDriver(state), telemetry=tel).run()
+                merged = ("acme/app", 10, "squash", "sha1") in gh.merged
+                self.assertEqual(merged, should_merge)
 
     def test_fair_share_round_robin_and_urgent_lane(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
