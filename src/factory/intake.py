@@ -50,9 +50,12 @@ def draft_issue(
 ) -> DraftedIssue:
     context = _gather_repo_context(repo)
     prompt = (
-        "Turn the user's brief request into a crisp, concrete GitHub issue for an autonomous coding worker.\n"
-        "Return ONLY valid JSON with keys `title` (imperative, <= 72 chars) and `body` (concise Markdown with "
-        "`## Context`, `## Requirements`, and `## Done when` checklist).\n"
+        "Turn the user's brief request into a crisp, human-readable GitHub issue for an autonomous coding worker.\n"
+        "Write for a 10-second human scan first: use plain English in `## Problem`, `## Change`, and `## Done when` "
+        "focused on observable behavior, not a wall of internal symbol names or implementation steps (the worker reads the codebase).\n"
+        "Add a brief optional `## Notes for the worker` section ONLY for non-obvious pointers or constraints, and an optional "
+        "`## Out of scope` section if needed.\n"
+        "Return ONLY valid JSON with keys `title` (plain imperative outcome, <= 72 chars) and `body` (concise Markdown).\n"
         "Do NOT include AI attribution footers or filler prose.\n\n"
         f"Target repository: {repo.name}\n\n"
         f"{context}\n\n"

@@ -10,7 +10,7 @@ You write an issue and label it `factory`. The factory builds it in an isolated 
 
 ```
 GitHub Issues & PRs
-       │  (1-min OS timer: systemd on Linux / launchd on macOS)
+       │  (adaptive daemon: 5s active / 30s idle, batched GraphQL)
        ▼
 ┌─────────────────────────────────────────┐
 │  Watcher + Dispatcher  (0 LLM tokens!)  │  Python stdlib CLI (`bin/factory`)
@@ -62,7 +62,7 @@ GitHub Issues & PRs
 | `factory:complex` | you (optional) | Use `worker_complex` model for this issue |
 | `factory:auto-merge` | you (optional) | Auto-merge once preflight, clean review, CI, and safety gates pass |
 | `factory:in-progress` | dispatcher | A worker is actively building, healing, or handling feedback |
-| `factory:pr-open` | worker | PR passed preflight, minimalist review, and CI—ready for you |
+| `factory:pr-open` | dispatcher | PR passed preflight, minimalist review, and CI—ready for you |
 | `factory:blocked` | worker / dispatcher | Needs your decision. Reply on the issue to resume |
 
 **GitHub comment slash commands** (from trusted authors on any issue or PR):
@@ -107,7 +107,7 @@ cd software-factory
 | `factory doctor [--fix]` | Verify environment (and `--fix` missing labels, orphan worktrees, stale threads) |
 | `factory install-schedule` / `uninstall-schedule` | Install/remove watcher timer, daily retro timer, self-update timer, and live dashboard service |
 | `factory self-update` | Fast-forward this checkout to the latest `main` if its tests pass, then re-apply the schedule and run `doctor` |
-| `factory watch [--force]` | Run one zero-token change-detection + dispatch pass |
+| `factory watch [--daemon] [--force]` | Run zero-token change-detection + dispatch (one-shot or adaptive daemon) |
 | `factory dispatch` | Run the deterministic orchestrator directly |
 | `factory status [--watch] [--offline]` | Live multi-repo terminal board and telemetry |
 | `factory dashboard [--serve --bind tailscale] [--html]` | Serve live auto-refreshing UI or export static HTML snapshot |

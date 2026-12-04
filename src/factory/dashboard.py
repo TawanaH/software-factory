@@ -26,6 +26,7 @@ from .drivers import BaseDriver, WorkerStatus, get_driver
 from .github import GitHubClient
 from .telemetry import TelemetryStore, utc_now_iso
 from .usage import collect_model_usage, collect_quota, lookup_issue_usage
+from .watcher import WATCH_CACHE_FILE, read_watch_cache
 
 
 def resolve_bind_host(bind: str) -> str:
@@ -64,13 +65,18 @@ def _watch_timer_info() -> dict[str, Any]:
     active = None
     system = platform.system().lower()
     if system == "linux":
-        res = subprocess.run(
-            ["systemctl", "--user", "is-active", "software-factory-watch.timer"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        active = res.returncode == 0
+        for unit in ("software-factory-watch.service", "software-factory-watch.timer"):
+            res = subprocess.run(
+                ["systemctl", "--user", "is-active", unit],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0:
+                active = True
+                break
+        else:
+            active = False
     return {"active": active, "last_dispatch_at": last_dispatch}
 
 
@@ -84,6 +90,7 @@ def collect_live_state(
     live: bool = True,
     t3_db_path: str | Path | None = None,
     t3_logs_dir: str | Path | None = None,
+    use_watch_cache: bool = True,
 ) -> dict[str, Any]:
     """Build a complete, JSON-serializable snapshot of all watched repos, workers, and metrics."""
     labels = config.labels
@@ -93,6 +100,15 @@ def collect_live_state(
         labels["pr_open"],
         labels["blocked"],
     ]
+
+    watch_cache: dict[str, Any] | None = None
+    if live and use_watch_cache:
+        candidate = read_watch_cache(telemetry.state_dir)
+        if candidate is not None:
+            age = time.time() - float(candidate.get("updated_at") or 0.0)
+            max_age = max(20.0, float(config.watch.idle_seconds) + 10.0)
+            if 0.0 <= age <= max_age:
+                watch_cache = candidate
 
     model_usage = _safe_model_usage(config.driver, t3_db_path)
     quota = _safe_quota(config.driver, t3_logs_dir)
@@ -118,14 +134,35 @@ def collect_live_state(
 
         workers_by_title: dict[str, WorkerStatus] = {}
         if live:
-            try:
-                for w in driver.list_workers(repo):
-                    workers_by_title[w.title] = w
-            except Exception:  # noqa: BLE001
-                pass
+            cached_workers = ((watch_cache or {}).get("workers") or {}).get(repo.name)
+            if isinstance(cached_workers, list):
+                for raw_w in cached_workers:
+                    if isinstance(raw_w, dict) and raw_w.get("title"):
+                        w = WorkerStatus(
+                            ref=str(raw_w.get("ref") or ""),
+                            title=str(raw_w.get("title") or ""),
+                            state=str(raw_w.get("state") or "unknown"),
+                            model=str(raw_w.get("model") or ""),
+                            provider=str(raw_w.get("provider") or ""),
+                            settled=bool(raw_w.get("settled", False)),
+                            link=str(raw_w.get("link") or ""),
+                            updated_at=str(raw_w.get("updated_at") or ""),
+                        )
+                        workers_by_title[w.title] = w
+            else:
+                try:
+                    for w in driver.list_workers(repo):
+                        workers_by_title[w.title] = w
+                except Exception:  # noqa: BLE001
+                    pass
 
             try:
-                snap = gh.watch_snapshot(repo.name, watch_labels)
+                cached_snaps = (watch_cache or {}).get("snapshots") or {}
+                snap = (
+                    cached_snaps[repo.name]
+                    if isinstance(cached_snaps, dict) and repo.name in cached_snaps
+                    else gh.watch_snapshot(repo.name, watch_labels)
+                )
                 repo_data = (snap.get("data") or {}).get("repository") or {}
                 issue_nodes = ((repo_data.get("issues") or {}).get("nodes")) or []
                 pr_nodes = ((repo_data.get("pullRequests") or {}).get("nodes")) or []
@@ -444,42 +481,57 @@ def format_terminal_status(state: dict[str, Any]) -> str:
 def render_dashboard_html(
     initial_state: dict[str, Any] | None = None,
     live_mode: bool = False,
-    poll_seconds: int = 15,
+    poll_seconds: int = 5,
 ) -> str:
     """Render the self-contained Mission Control HTML page.
 
-    In live_mode=True, polls /api/state every poll_seconds (30s when idle, paused when hidden).
+    In live_mode=True, polls /api/state every poll_seconds (slower when all lanes idle, paused when hidden).
     In live_mode=False, renders initial_state statically with zero network calls.
     """
     embedded = json.dumps(initial_state or {}, separators=(",", ":")).replace("</", "<\\/")
     live_flag = "true" if live_mode else "false"
     return _DASHBOARD_HTML_TEMPLATE.replace("__INITIAL_STATE__", embedded).replace(
         "__LIVE_MODE__", live_flag
-    ).replace("__POLL_SECONDS__", str(max(5, int(poll_seconds))))
+    ).replace("__POLL_SECONDS__", str(max(2, int(poll_seconds))))
 
 
 class _StateCache:
-    """Thread-safe on-demand cache so idle tabs cost 0 GitHub API calls."""
+    """Thread-safe on-demand cache so idle tabs cost 0 GitHub API calls.
 
-    def __init__(self, ttl_seconds: int = 15, days: int = 7) -> None:
-        self.ttl_seconds = max(5, ttl_seconds)
+    Automatically invalidates whenever the watcher daemon publishes a newer
+    `watch_cache.json` so PR/issue lane moves show up immediately.
+    """
+
+    def __init__(self, ttl_seconds: int = 5, days: int = 7, state_dir: Path | None = None) -> None:
+        self.ttl_seconds = max(2, ttl_seconds)
         self.days = days
+        self.state_dir = state_dir
         self._lock = threading.Lock()
         self._cached: dict[str, Any] | None = None
         self._fetched_at: float = 0.0
+        self._watch_cache_mtime: float = 0.0
+
+    def _current_watch_mtime(self) -> float:
+        p = (self.state_dir or state_home()) / WATCH_CACHE_FILE
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return 0.0
 
     def get(self, force: bool = False) -> dict[str, Any]:
         with self._lock:
             now = time.monotonic()
-            min_interval = 3.0 if force else float(self.ttl_seconds)
-            if self._cached is not None and (now - self._fetched_at) < min_interval:
+            watch_mtime = self._current_watch_mtime()
+            watch_advanced = watch_mtime > self._watch_cache_mtime
+            min_interval = 2.0 if force else float(self.ttl_seconds)
+            if self._cached is not None and not watch_advanced and (now - self._fetched_at) < min_interval:
                 return self._cached
 
             config = load_factory_config()
             repos = load_repo_configs()
             gh = GitHubClient()
             driver = get_driver(config)
-            telemetry = TelemetryStore()
+            telemetry = TelemetryStore(self.state_dir)
             state = collect_live_state(
                 config=config,
                 repos=repos,
@@ -488,16 +540,18 @@ class _StateCache:
                 telemetry=telemetry,
                 days=self.days,
                 live=True,
+                use_watch_cache=not force,
             )
             self._cached = state
             self._fetched_at = time.monotonic()
+            self._watch_cache_mtime = watch_mtime
             return state
 
 
 def make_dashboard_server(
     host: str,
     port: int,
-    poll_seconds: int = 15,
+    poll_seconds: int = 5,
     days: int = 7,
 ) -> ThreadingHTTPServer:
     cache = _StateCache(ttl_seconds=poll_seconds, days=days)
@@ -1471,8 +1525,8 @@ async function fetchLive(force = false) {
     if (data && data.error) throw new Error(data.error);
     pulse.classList.remove("err", "idle");
     render(data);
-    const busy = data.totals && (data.totals.in_progress > 0 || data.totals.queued > 0);
-    countdown = busy ? POLL_SECONDS : Math.max(POLL_SECONDS * 2, 30);
+    const busy = data.totals && (data.totals.in_progress > 0 || data.totals.queued > 0 || data.totals.blocked > 0 || data.totals.pr_open > 0);
+    countdown = busy ? POLL_SECONDS : Math.max(POLL_SECONDS * 3, 20);
     cycleLen = countdown;
     setPill(`Live · ${countdown}s`, 1);
   } catch (e) {

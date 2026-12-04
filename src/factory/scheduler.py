@@ -1,8 +1,9 @@
 """Cross-platform scheduler installer: Linux systemd --user & macOS launchd.
 
 Manages:
-  - 1-minute watcher timer/agent
+  - adaptive persistent watcher daemon (`factory watch --daemon`)
   - daily retro timer/agent (when retro.enabled)
+  - self-update timer/agent (when self_update.enabled)
   - lightweight Mission Control dashboard service (when dashboard.enabled)
 """
 
@@ -43,22 +44,16 @@ def render_systemd_units(
     units: dict[str, str] = {
         "software-factory-watch.service": (
             "[Unit]\n"
-            "Description=Software factory watcher: dispatches on GitHub changes\n\n"
+            "Description=Software factory adaptive watcher daemon\n"
+            "After=network-online.target\n\n"
             "[Service]\n"
-            "Type=oneshot\n"
+            "Type=simple\n"
             f"Environment=PATH={path_env}\n"
-            f"ExecStart={factory_bin} watch\n"
-            "TimeoutStartSec=120\n"
-        ),
-        "software-factory-watch.timer": (
-            "[Unit]\n"
-            "Description=Run software factory watcher every minute\n\n"
-            "[Timer]\n"
-            "OnBootSec=1min\n"
-            "OnUnitActiveSec=1min\n"
-            "AccuracySec=5s\n\n"
+            f"ExecStart={factory_bin} watch --daemon\n"
+            "Restart=always\n"
+            "RestartSec=5\n\n"
             "[Install]\n"
-            "WantedBy=timers.target\n"
+            "WantedBy=default.target\n"
         ),
     }
     if config.retro.enabled:
@@ -127,9 +122,9 @@ def render_launchd_plists(
     env = {"PATH": default_path_env()}
     watch_plist = {
         "Label": MAC_WATCH_LABEL,
-        "ProgramArguments": [str(factory_bin), "watch"],
-        "StartInterval": 60,
+        "ProgramArguments": [str(factory_bin), "watch", "--daemon"],
         "RunAtLoad": True,
+        "KeepAlive": True,
         "EnvironmentVariables": env,
         "StandardOutPath": str(log_dir / "watch.stdout.log"),
         "StandardErrorPath": str(log_dir / "watch.stderr.log"),
@@ -204,12 +199,23 @@ def install_schedule(
         for name, content in units.items():
             (dest / name).write_text(content, encoding="utf-8")
             logs.append(f"wrote {dest / name}")
+        # Remove legacy 1-minute timer if upgrading from an older install.
+        subprocess.run(
+            ["systemctl", "--user", "disable", "--now", "software-factory-watch.timer"],
+            capture_output=True,
+            check=False,
+        )
+        (dest / "software-factory-watch.timer").unlink(missing_ok=True)
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
         subprocess.run(
-            ["systemctl", "--user", "enable", "--now", "software-factory-watch.timer"],
+            ["systemctl", "--user", "enable", "--now", "software-factory-watch.service"],
             check=True,
         )
-        logs.append("enabled software-factory-watch.timer")
+        subprocess.run(
+            ["systemctl", "--user", "restart", "software-factory-watch.service"],
+            check=True,
+        )
+        logs.append("enabled software-factory-watch.service")
         if config.retro.enabled:
             subprocess.run(
                 ["systemctl", "--user", "enable", "--now", "software-factory-retro.timer"],
@@ -296,6 +302,7 @@ def uninstall_schedule(os_name: str | None = None) -> list[str]:
     if system == "linux":
         dest = Path.home() / ".config" / "systemd" / "user"
         for unit in (
+            "software-factory-watch.service",
             "software-factory-watch.timer",
             "software-factory-retro.timer",
             "software-factory-update.timer",

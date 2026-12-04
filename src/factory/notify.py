@@ -89,9 +89,9 @@ class Notifier:
         req = urllib.request.Request(webhook, data=data, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return 200 <= resp.status < 300
+                return sent or (200 <= resp.status < 300)
         except (urllib.error.URLError, OSError, ValueError):
-            return False
+            return sent
 
 
 def notify_desktop(title: str, message: str, urgency: str = "normal") -> bool:
@@ -110,4 +110,11 @@ def notify_desktop(title: str, message: str, urgency: str = "normal") -> bool:
 
 
 def _applescript_str(text: str) -> str:
-    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    escaped = (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r\n", "\\n")
+        .replace("\r", "\\n")
+        .replace("\n", "\\n")
+    )
+    return f'"{escaped}"'

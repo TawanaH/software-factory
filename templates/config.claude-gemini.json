@@ -53,7 +53,12 @@
     "enabled": true,
     "bind": "127.0.0.1",
     "port": 8765,
-    "poll_seconds": 15
+    "poll_seconds": 5
+  },
+  "watch": {
+    "active_seconds": 5,
+    "idle_seconds": 30,
+    "cooldown_seconds": 120
   },
   "notifications": {
     "desktop": true,
