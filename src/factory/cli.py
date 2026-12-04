@@ -44,6 +44,10 @@ from .watcher import Watcher
 
 def cmd_watch(args: argparse.Namespace) -> int:
     config = load_factory_config()
+    if getattr(args, "active_seconds", 0):
+        config.watch.active_seconds = max(3, int(args.active_seconds))
+    if getattr(args, "idle_seconds", 0):
+        config.watch.idle_seconds = max(config.watch.active_seconds, int(args.idle_seconds))
     repos = load_repo_configs()
     gh = GitHubClient()
     driver = get_driver(config)
@@ -51,6 +55,23 @@ def cmd_watch(args: argparse.Namespace) -> int:
     notifier = Notifier(config.notifications)
     dispatcher = Dispatcher(config, repos, gh, driver, telemetry=telemetry, notifier=notifier)
     watcher = Watcher(config, repos, gh, driver, dispatch_fn=dispatcher.run)
+
+    if getattr(args, "daemon", False):
+        print(
+            f"software-factory watcher daemon started "
+            f"(active={config.watch.active_seconds}s, idle={config.watch.idle_seconds}s)",
+            flush=True,
+        )
+
+        def _log_tick(res: object) -> None:
+            if getattr(res, "dispatched", False):
+                print(f"dispatched ({getattr(res, 'reason', '')})", flush=True)
+                for act in getattr(res, "actions", []) or []:
+                    print(f"  {act}", flush=True)
+
+        watcher.serve(on_tick=_log_tick)
+        return 0
+
     res = watcher.run(force=args.force)
     if res.dispatched:
         print(f"dispatched ({res.reason})")
@@ -426,6 +447,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     w = sub.add_parser("watch", help="Check GitHub fingerprint and dispatch only on changes (0 LLM tokens)")
     w.add_argument("--force", action="store_true", help="Dispatch even if fingerprint is unchanged")
+    w.add_argument("--daemon", action="store_true", help="Run continuously with adaptive fast polling")
+    w.add_argument("--active-seconds", type=int, default=0, help="Override active poll interval in seconds")
+    w.add_argument("--idle-seconds", type=int, default=0, help="Override idle poll interval in seconds")
     w.set_defaults(func=cmd_watch)
 
     d = sub.add_parser("dispatch", help="Run one deterministic dispatch pass across all configured repos")

@@ -112,7 +112,7 @@ class DashboardConfig:
     enabled: bool = True
     bind: str = "127.0.0.1"  # "127.0.0.1", "tailscale", or explicit host/IP
     port: int = 8765
-    poll_seconds: int = 15
+    poll_seconds: int = 5
     host_label: str = ""
 
     @classmethod
@@ -123,9 +123,25 @@ class DashboardConfig:
             enabled=bool(data.get("enabled", True)),
             bind=str(data.get("bind") or "127.0.0.1").strip(),
             port=int(data.get("port", 8765)),
-            poll_seconds=max(5, int(data.get("poll_seconds", 15))),
+            poll_seconds=max(2, int(data.get("poll_seconds", 5))),
             host_label=str(data.get("host_label") or "").strip(),
         )
+
+
+@dataclass
+class WatchConfig:
+    active_seconds: int = 5
+    idle_seconds: int = 30
+    cooldown_seconds: int = 120
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "WatchConfig":
+        if not data:
+            return cls()
+        active = max(3, int(data.get("active_seconds", 5)))
+        idle = max(active, int(data.get("idle_seconds", 30)))
+        cooldown = max(0, int(data.get("cooldown_seconds", 120)))
+        return cls(active_seconds=active, idle_seconds=idle, cooldown_seconds=cooldown)
 
 
 @dataclass
@@ -175,6 +191,7 @@ class FactoryConfig:
     stuck_timeout_hours: float = 4.0
     crash_timeout_minutes: float = 15.0
     lgtm_ci_wait_hours: float = 1.0
+    ci_grace_seconds: int = 60
     max_watch_retries: int = 3
     max_auto_heals: int = 2
     worker_model: ModelConfig = field(
@@ -201,6 +218,7 @@ class FactoryConfig:
     review: ReviewConfig = field(default_factory=ReviewConfig)
     retro: RetroConfig = field(default_factory=RetroConfig)
     dashboard: DashboardConfig = field(default_factory=DashboardConfig)
+    watch: WatchConfig = field(default_factory=WatchConfig)
     notifications: NotificationConfig = field(default_factory=NotificationConfig)
     self_update: SelfUpdateConfig = field(default_factory=SelfUpdateConfig)
     driver_options: dict[str, Any] = field(default_factory=dict)
@@ -216,6 +234,7 @@ class FactoryConfig:
             stuck_timeout_hours=float(data.get("stuck_timeout_hours", 4.0)),
             crash_timeout_minutes=float(data.get("crash_timeout_minutes", 15.0)),
             lgtm_ci_wait_hours=float(data.get("lgtm_ci_wait_hours", 1.0)),
+            ci_grace_seconds=max(0, int(data.get("ci_grace_seconds", 60))),
             max_watch_retries=int(data.get("max_watch_retries", 3)),
             max_auto_heals=int(data.get("max_auto_heals", 2)),
             worker_model=ModelConfig.from_dict(models.get("worker")),
@@ -228,6 +247,7 @@ class FactoryConfig:
             review=ReviewConfig.from_dict(data.get("review")),
             retro=RetroConfig.from_dict(data.get("retro")),
             dashboard=DashboardConfig.from_dict(data.get("dashboard")),
+            watch=WatchConfig.from_dict(data.get("watch")),
             notifications=NotificationConfig.from_dict(data.get("notifications")),
             self_update=SelfUpdateConfig.from_dict(data.get("self_update")),
             driver_options=dict(data.get("driver_options") or {}),

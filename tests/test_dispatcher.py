@@ -96,6 +96,7 @@ class MockGH:
         self.retargeted: list[tuple[int, str]] = []
         self.deleted_branches: list[str] = []
         self.closed_issues: list[int] = []
+        self.reactions: list[tuple[str, str, int, str]] = []
 
     def get_owner(self) -> str:
         return self.owner
@@ -124,6 +125,9 @@ class MockGH:
 
     def edit_issue_labels(self, repo: str, issue_num: int, add: list[str] | None = None, remove: list[str] | None = None) -> None:
         self.label_edits.append((issue_num, list(add or []), list(remove or [])))
+
+    def add_reaction(self, repo: str, kind: str, target_id: int, content: str) -> None:
+        self.reactions.append((repo, kind, target_id, content))
 
     def comment_issue(self, repo: str, issue_num: int, body: str) -> None:
         self.issue_comments_posted.append((issue_num, body))

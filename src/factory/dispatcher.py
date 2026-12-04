@@ -114,6 +114,132 @@ def _pr_body_has_high_risk(body: str) -> bool:
     return bool(re.search(r"risk\s*:?\s*\*?\*?high\b", low))
 
 
+class _PassCache:
+    """Per-dispatch-pass read-through cache over GitHubClient.
+
+    Eliminates duplicate gh/HTTP round-trips across steps 0–7 and invalidates
+    affected entries immediately whenever the dispatcher mutates GitHub state.
+    """
+
+    def __init__(self, gh: GitHubClient) -> None:
+        self._gh = gh
+        self._issues: dict[tuple[str, str, str, str | None], list[dict[str, Any]]] = {}
+        self._prs: dict[tuple[str, str, str | None, str | None, int], list[dict[str, Any]]] = {}
+        self._pr_detail: dict[tuple[str, int], dict[str, Any]] = {}
+        self._issue_comments: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        self._pr_issue_comments: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        self._pr_review_comments: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        self._pr_reviews: dict[tuple[str, int], list[dict[str, Any]]] = {}
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._gh, name)
+
+    def _invalidate_repo_issues(self, repo: str) -> None:
+        for k in [k for k in self._issues if k[0] == repo]:
+            del self._issues[k]
+
+    def _invalidate_repo_prs(self, repo: str, pr_num: int | None = None) -> None:
+        for k in [k for k in self._prs if k[0] == repo]:
+            del self._prs[k]
+        if pr_num is None:
+            for k in [k for k in self._pr_detail if k[0] == repo]:
+                del self._pr_detail[k]
+        else:
+            self._pr_detail.pop((repo, pr_num), None)
+
+    def list_issues(
+        self, repo: str, label: str, state: str = "open", author: str | None = None
+    ) -> list[dict[str, Any]]:
+        key = (repo, label, state, author)
+        if key not in self._issues:
+            self._issues[key] = self._gh.list_issues(repo, label, state=state, author=author)
+        return list(self._issues[key])
+
+    def list_prs(
+        self,
+        repo: str,
+        state: str = "all",
+        head: str | None = None,
+        base: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        key = (repo, state, head, base, limit)
+        if key not in self._prs:
+            kwargs: dict[str, Any] = {"state": state, "head": head, "base": base}
+            if limit != 100:
+                kwargs["limit"] = limit
+            self._prs[key] = self._gh.list_prs(repo, **kwargs)
+        return list(self._prs[key])
+
+    def get_pr(self, repo: str, pr_num: int) -> dict[str, Any]:
+        key = (repo, pr_num)
+        if key not in self._pr_detail:
+            self._pr_detail[key] = self._gh.get_pr(repo, pr_num)
+        return self._pr_detail[key]
+
+    def list_issue_comments(self, repo: str, issue_num: int) -> list[dict[str, Any]]:
+        key = (repo, issue_num)
+        if key not in self._issue_comments:
+            self._issue_comments[key] = self._gh.list_issue_comments(repo, issue_num)
+        return list(self._issue_comments[key])
+
+    def list_pr_issue_comments(self, repo: str, pr_num: int) -> list[dict[str, Any]]:
+        key = (repo, pr_num)
+        if key not in self._pr_issue_comments:
+            self._pr_issue_comments[key] = self._gh.list_pr_issue_comments(repo, pr_num)
+        return list(self._pr_issue_comments[key])
+
+    def list_pr_review_comments(self, repo: str, pr_num: int) -> list[dict[str, Any]]:
+        key = (repo, pr_num)
+        if key not in self._pr_review_comments:
+            self._pr_review_comments[key] = self._gh.list_pr_review_comments(repo, pr_num)
+        return list(self._pr_review_comments[key])
+
+    def list_pr_reviews(self, repo: str, pr_num: int) -> list[dict[str, Any]]:
+        key = (repo, pr_num)
+        if key not in self._pr_reviews:
+            self._pr_reviews[key] = self._gh.list_pr_reviews(repo, pr_num)
+        return list(self._pr_reviews[key])
+
+    def edit_issue_labels(
+        self,
+        repo: str,
+        issue_num: int,
+        add: list[str] | None = None,
+        remove: list[str] | None = None,
+    ) -> None:
+        self._gh.edit_issue_labels(repo, issue_num, add=add, remove=remove)
+        self._invalidate_repo_issues(repo)
+
+    def comment_issue(self, repo: str, issue_num: int, body: str) -> None:
+        self._gh.comment_issue(repo, issue_num, body)
+        self._issue_comments.pop((repo, issue_num), None)
+
+    def close_issue(self, repo: str, issue_num: int, comment: str) -> None:
+        self._gh.close_issue(repo, issue_num, comment)
+        self._invalidate_repo_issues(repo)
+        self._issue_comments.pop((repo, issue_num), None)
+
+    def comment_pr(self, repo: str, pr_num: int, body: str) -> None:
+        self._gh.comment_pr(repo, pr_num, body)
+        self._pr_issue_comments.pop((repo, pr_num), None)
+
+    def edit_pr_base(self, repo: str, pr_num: int, base: str) -> None:
+        self._gh.edit_pr_base(repo, pr_num, base)
+        self._invalidate_repo_prs(repo, pr_num)
+
+    def merge_pr(self, repo: str, pr_num: int, method: str, head_sha: str) -> None:
+        self._gh.merge_pr(repo, pr_num, method, head_sha)
+        self._invalidate_repo_prs(repo, pr_num)
+
+    def create_issue(
+        self, repo: str, title: str, body: str, labels: list[str] | None = None
+    ) -> str:
+        url = self._gh.create_issue(repo, title=title, body=body, labels=labels)
+        self._invalidate_repo_issues(repo)
+        return url
+
+
 class Dispatcher:
     def __init__(
         self,
@@ -128,18 +254,44 @@ class Dispatcher:
     ) -> None:
         self.config = config
         self.repos = repos
-        self.gh = gh
+        self.gh: Any = gh
         self.driver = driver
         self.telemetry = telemetry or TelemetryStore()
         self.notifier = notifier or Notifier(config.notifications)
         self.now_fn = now_fn or (lambda: datetime.now(timezone.utc))
         self.factory_dir = factory_dir or factory_root()
         self.labels = config.labels
+        self._events_cache: list[dict[str, Any]] | None = None
+
+    def _events(self) -> list[dict[str, Any]]:
+        if self._events_cache is None:
+            self._events_cache = self.telemetry.read_events()
+        return self._events_cache
+
+    def _record_event(self, event_type: str, repo: str = "", issue: int | None = None, **fields: Any) -> None:
+        self.telemetry.record(event_type, repo=repo, issue=issue, **fields)
+        if self._events_cache is not None:
+            entry: dict[str, Any] = {"event": event_type, **fields}
+            if repo:
+                entry["repo"] = repo
+            if issue is not None:
+                entry["issue"] = issue
+            self._events_cache.append(entry)
 
     def run(self) -> list[str]:
-        owner = self.gh.get_owner()
+        raw_gh = self.gh
+        self.gh = _PassCache(raw_gh)
+        self._events_cache = None
         self._routed: set[tuple[str, str, int]] | None = None
         self._notified: set[tuple[str, str, int]] | None = None
+        try:
+            return self._run_cached()
+        finally:
+            self.gh = raw_gh
+            self._events_cache = None
+
+    def _run_cached(self) -> list[str]:
+        owner = self.gh.get_owner()
         actions: list[str] = []
         errors: list[str] = []
 
@@ -256,7 +408,7 @@ class Dispatcher:
         if self._routed is None:
             self._routed = {
                 (str(ev.get("repo")), str(ev.get("kind")), int(ev.get("comment_id") or 0))
-                for ev in self.telemetry.read_events()
+                for ev in self._events()
                 if ev.get("event") == "comment_routed"
             }
         return (repo_name, kind, int(comment.get("id", 0))) in self._routed
@@ -264,7 +416,7 @@ class Dispatcher:
     def _mark_routed(self, repo_name: str, issue_num: int, items: list[dict[str, Any]]) -> None:
         """Call only after the worker was woken, so a failed wake leaves the comments to route again."""
         for item in items:
-            self.telemetry.record(
+            self._record_event(
                 "comment_routed", repo=repo_name, issue=issue_num, kind=item["kind"], comment_id=item["id"], url=item["url"]
             )
             if self._routed is not None:
@@ -323,7 +475,7 @@ class Dispatcher:
                     remove=[self.labels["in_progress"], self.labels["pr_open"], self.labels["queue"]],
                 )
                 self._reply_command(repo.name, num, pr_num, source, f"{SLASH_HANDLED_MARKER} `/pause` applied {tag}. Reply here to resume.")
-                self.telemetry.record("slash_command", repo=repo.name, issue=num, command=cmd)
+                self._record_event("slash_command", repo=repo.name, issue=num, command=cmd)
                 actions.append(f"cmd-pause {repo.name}#{num}")
                 continue
 
@@ -343,7 +495,7 @@ class Dispatcher:
                     source,
                     f"{SLASH_HANDLED_MARKER} `/cancel` applied {tag}. Removed factory labels, worktree, and archived threads.",
                 )
-                self.telemetry.record("slash_command", repo=repo.name, issue=num, command=cmd)
+                self._record_event("slash_command", repo=repo.name, issue=num, command=cmd)
                 actions.append(f"cmd-cancel {repo.name}#{num}")
                 continue
 
@@ -362,32 +514,29 @@ class Dispatcher:
                 if pr_num is None:
                     self._reply_command(repo.name, num, None, source, f"{SLASH_HANDLED_MARKER} `/rebase` ignored {tag}: no open PR for this issue.")
                     continue
-                self.gh.edit_issue_labels(
-                    repo.name,
-                    num,
-                    add=[self.labels["in_progress"]],
-                    remove=[self.labels["pr_open"], self.labels["blocked"]],
-                )
                 msg = (
                     f"Follow the Conflict & CI-Heal Mode section of {self.factory_dir}/prompts/worker.md.\n"
                     f"REPO={repo.name} ISSUE={num} PR={pr_num} START={start_branch} FACTORY={self.factory_dir}\n"
                     f"Reason: Author requested `/rebase` onto `origin/{start_branch}`."
                     + (f" Extra note: {arg}" if arg else "")
                 )
-                ref = self._wake_worker(repo, num, start_branch, msg, self._model_for_issue(issue))
+                ref = self._transition_and_wake(
+                    repo,
+                    num,
+                    start_branch,
+                    msg,
+                    self._model_for_issue(issue),
+                    current_labels=labels,
+                    add_labels=[self.labels["in_progress"]],
+                    remove_labels=[self.labels["pr_open"], self.labels["blocked"]],
+                )
                 if not already_in_progress:
                     in_progress_count += 1
                 self._reply_command(repo.name, num, pr_num, source, f"{SLASH_HANDLED_MARKER} `/rebase` started {tag} on `origin/{start_branch}`.")
-                self.telemetry.record("slash_command", repo=repo.name, issue=num, pr=pr_num, command=cmd)
+                self._record_event("slash_command", repo=repo.name, issue=num, pr=pr_num, command=cmd)
                 actions.append(f"cmd-rebase {repo.name}#{num} -> {ref}")
 
             elif cmd == "escalate":
-                self.gh.edit_issue_labels(
-                    repo.name,
-                    num,
-                    add=[self.labels["in_progress"], self.labels["complex"]],
-                    remove=[self.labels["pr_open"], self.labels["blocked"], self.labels["queue"]],
-                )
                 msg = (
                     f"Follow {self.factory_dir}/prompts/worker.md.\n"
                     f"REPO={repo.name} ISSUE={num} START={start_branch} FACTORY={self.factory_dir}\n"
@@ -395,8 +544,16 @@ class Dispatcher:
                     f"Pull latest `origin/{branch_for_issue(num)}` if it exists and complete the task cleanly."
                     + (f" Extra guidance: {arg}" if arg else "")
                 )
-                ref = self._wake_worker(
-                    repo, num, start_branch, msg, self.config.worker_complex_model, force_fresh_if_model_differs=True
+                ref = self._transition_and_wake(
+                    repo,
+                    num,
+                    start_branch,
+                    msg,
+                    self.config.worker_complex_model,
+                    current_labels=labels,
+                    add_labels=[self.labels["in_progress"], self.labels["complex"]],
+                    remove_labels=[self.labels["pr_open"], self.labels["blocked"], self.labels["queue"]],
+                    force_fresh_if_model_differs=True,
                 )
                 if not already_in_progress:
                     in_progress_count += 1
@@ -407,7 +564,7 @@ class Dispatcher:
                     source,
                     f"{SLASH_HANDLED_MARKER} `/escalate` started {tag} using `{self.config.worker_complex_model.model}`.",
                 )
-                self.telemetry.record(
+                self._record_event(
                     "escalated",
                     repo=repo.name,
                     issue=num,
@@ -418,43 +575,50 @@ class Dispatcher:
 
             elif cmd == "retry":
                 model = self.config.worker_complex_model if self.labels["blocked"] in labels else self._model_for_issue(issue)
-                self.gh.edit_issue_labels(
-                    repo.name,
-                    num,
-                    add=[self.labels["in_progress"]],
-                    remove=[self.labels["pr_open"], self.labels["blocked"], self.labels["queue"]],
-                )
                 msg = (
                     f"Follow {self.factory_dir}/prompts/worker.md.\n"
                     f"REPO={repo.name} ISSUE={num} START={start_branch} FACTORY={self.factory_dir}\n"
                     f"Retrying per author `/retry` command. Check latest comments, branch state, and CI."
                     + (f" Note: {arg}" if arg else "")
                 )
-                ref = self._wake_worker(repo, num, start_branch, msg, model, force_fresh_if_model_differs=True)
+                ref = self._transition_and_wake(
+                    repo,
+                    num,
+                    start_branch,
+                    msg,
+                    model,
+                    current_labels=labels,
+                    add_labels=[self.labels["in_progress"]],
+                    remove_labels=[self.labels["pr_open"], self.labels["blocked"], self.labels["queue"]],
+                    force_fresh_if_model_differs=True,
+                )
                 if not already_in_progress:
                     in_progress_count += 1
                 self._reply_command(repo.name, num, pr_num, source, f"{SLASH_HANDLED_MARKER} `/retry` started {tag} using `{model.model}`.")
-                self.telemetry.record("slash_command", repo=repo.name, issue=num, command=cmd)
+                self._record_event("slash_command", repo=repo.name, issue=num, command=cmd)
                 actions.append(f"cmd-retry {repo.name}#{num} -> {ref}")
 
             elif cmd == "split":
-                self.gh.edit_issue_labels(
-                    repo.name,
-                    num,
-                    add=[self.labels["in_progress"]],
-                    remove=[self.labels["pr_open"], self.labels["blocked"], self.labels["queue"]],
-                )
                 msg = (
                     f"Follow the Split Mode section of {self.factory_dir}/prompts/worker.md.\n"
                     f"REPO={repo.name} ISSUE={num} START={start_branch} FACTORY={self.factory_dir}\n"
                     f"Author requested `/split`: break this issue into small, focused `blocked_by`-linked sub-issues."
                     + (f" Guidance: {arg}" if arg else "")
                 )
-                ref = self._wake_worker(repo, num, start_branch, msg, self._model_for_issue(issue))
+                ref = self._transition_and_wake(
+                    repo,
+                    num,
+                    start_branch,
+                    msg,
+                    self._model_for_issue(issue),
+                    current_labels=labels,
+                    add_labels=[self.labels["in_progress"]],
+                    remove_labels=[self.labels["pr_open"], self.labels["blocked"], self.labels["queue"]],
+                )
                 if not already_in_progress:
                     in_progress_count += 1
                 self._reply_command(repo.name, num, pr_num, source, f"{SLASH_HANDLED_MARKER} `/split` started {tag}.")
-                self.telemetry.record("slash_command", repo=repo.name, issue=num, command=cmd)
+                self._record_event("slash_command", repo=repo.name, issue=num, command=cmd)
                 actions.append(f"cmd-split {repo.name}#{num} -> {ref}")
 
         return actions, in_progress_count
@@ -497,6 +661,87 @@ class Dispatcher:
         else:
             self.gh.comment_issue(repo_name, issue_num, body)
 
+    def _ci_in_grace_period(self, pr: dict[str, Any]) -> bool:
+        """True when a PR's latest commit is too fresh to assume `ci_state == 'none'` means no CI."""
+        if self.config.ci_grace_seconds <= 0:
+            return False
+        _, latest_commit_dt = _latest_commit_info(pr)
+        if latest_commit_dt is None:
+            return False
+        return (self.now_fn() - latest_commit_dt) < timedelta(seconds=self.config.ci_grace_seconds)
+
+    def _trigger_pr_auto_heal(
+        self,
+        repo: RepoConfig,
+        issue: dict[str, Any],
+        pr: dict[str, Any],
+        heal_kind: str,
+        already_in_progress: bool,
+    ) -> str | None:
+        """Wake a worker to heal merge conflicts or failing CI, returning an action string or None if capped."""
+        num = int(issue["number"])
+        pr_num = int(pr["number"])
+        pr_base = str(pr.get("baseRefName") or repo.base_branch)
+        pr_comments = self.gh.list_pr_issue_comments(repo.name, pr_num)
+        prior_heals = sum(
+            1 for c in pr_comments if str(c.get("body") or "").lstrip().startswith(AUTO_HEAL_MARKER)
+        )
+        if prior_heals >= self.config.max_auto_heals:
+            return None
+
+        attempt = prior_heals + 1
+        escalate = attempt >= 2
+        model = self.config.worker_complex_model if escalate else self._model_for_issue(issue)
+        reason_text = (
+            f"merge conflicts against `{pr_base}`"
+            if heal_kind == "conflict"
+            else "failing CI checks"
+        )
+        labels = _label_names(issue)
+        add_labels = [self.labels["in_progress"]] + ([self.labels["complex"]] if escalate else [])
+        remove_labels = [] if already_in_progress else [self.labels["pr_open"]]
+        msg = (
+            f"Follow the Conflict & CI-Heal Mode section of {self.factory_dir}/prompts/worker.md.\n"
+            f"REPO={repo.name} ISSUE={num} PR={pr_num} START={pr_base} FACTORY={self.factory_dir}\n"
+            f"Auto-heal attempt {attempt}/{self.config.max_auto_heals}: {reason_text}."
+        )
+        ref = self._transition_and_wake(
+            repo,
+            num,
+            pr_base,
+            msg,
+            model,
+            current_labels=labels,
+            add_labels=add_labels,
+            remove_labels=remove_labels,
+            force_fresh_if_model_differs=escalate,
+        )
+        self.gh.comment_pr(
+            repo.name,
+            pr_num,
+            f"{AUTO_HEAL_MARKER} ({attempt}/{self.config.max_auto_heals}): detected {reason_text}; "
+            f"waking worker (`{model.model}`) to fix.",
+        )
+        self._record_event(
+            "auto_healed",
+            repo=repo.name,
+            issue=num,
+            pr=pr_num,
+            kind=heal_kind,
+            attempt=attempt,
+            escalated=escalate,
+        )
+        if escalate:
+            self._record_event(
+                "escalated",
+                repo=repo.name,
+                issue=num,
+                pr=pr_num,
+                model=model.model,
+                reason=heal_kind,
+            )
+        return f"auto-heal-{heal_kind} {repo.name}#{num} (PR #{pr_num}, {attempt}/{self.config.max_auto_heals}) -> {ref}"
+
     # ------------------------------------------------------------------
     # 1. Self-Healing State Reconciliation (0 LLM tokens to detect)
     # ------------------------------------------------------------------
@@ -505,7 +750,7 @@ class Dispatcher:
     ) -> tuple[list[str], int]:
         actions: list[str] = []
 
-        # 1a. Move finished in-progress issues to pr-open, and catch crashed workers.
+        # 1a. Move finished in-progress issues to pr-open, heal failing CI, and catch crashed workers.
         in_prog = self.gh.list_issues(repo.name, self.labels["in_progress"], state="open")
         for issue in sorted(in_prog, key=lambda i: int(i["number"])):
             num = int(issue["number"])
@@ -514,11 +759,12 @@ class Dispatcher:
                 continue
 
             open_prs = self.gh.list_prs(repo.name, state="open", head=branch_for_issue(num))
-            if open_prs:
-                pr = self.gh.get_pr(repo.name, int(open_prs[0]["number"]))
+            pr = self.gh.get_pr(repo.name, int(open_prs[0]["number"])) if open_prs else None
+            if pr is not None and status.state in {"settled", "idle"}:
                 pr_num = int(pr["number"])
                 ci_state = _check_rollup_status(pr)
-                if status.state in {"settled", "idle"} and ci_state in {"success", "none"}:
+                if ci_state == "success" or (ci_state == "none" and not self._ci_in_grace_period(pr)):
+                    issue_labels = _label_names(issue)
                     self.gh.edit_issue_labels(
                         repo.name,
                         num,
@@ -531,27 +777,65 @@ class Dispatcher:
                         and ev.get("repo") == repo.name
                         and ev.get("issue") == num
                         and ev.get("pr") == pr_num
-                        for ev in self.telemetry.read_events()
+                        for ev in self._events()
                     )
-                    self.telemetry.record(
+                    self._record_event(
                         "pr_updated" if seen_before else "pr_opened", repo=repo.name, issue=num, pr=pr_num
                     )
-                    self.notifier.send(
-                        "pr_ready",
-                        title=f"PR Ready: {repo.name}#{pr_num}",
-                        message=f"Issue #{num} is ready for review/LGTM.",
-                        url=str(pr.get("url") or ""),
-                        repo=repo.name,
-                        issue=num,
-                        pr=pr_num,
+                    will_try_auto_merge = (
+                        repo.allow_auto_merge
+                        and self.labels.get("auto_merge", "factory:auto-merge") in issue_labels
                     )
+                    if not will_try_auto_merge:
+                        self.notifier.send(
+                            "pr_ready",
+                            title=f"PR Ready: {repo.name}#{pr_num}",
+                            message=f"Issue #{num} is ready for review/LGTM.",
+                            url=str(pr.get("url") or ""),
+                            repo=repo.name,
+                            issue=num,
+                            pr=pr_num,
+                        )
                     in_progress_count = max(0, in_progress_count - 1)
                     actions.append(f"pr-open {repo.name}#{num} (PR #{pr_num})")
+                elif ci_state == "failure":
+                    pr_base = str(pr.get("baseRefName") or repo.base_branch)
+                    healed = (
+                        self._trigger_pr_auto_heal(repo, issue, pr, "ci_failure", already_in_progress=True)
+                        if self.config.max_auto_heals > 0 and not pr_base.startswith("factory/issue-")
+                        else None
+                    )
+                    if healed:
+                        actions.append(healed)
+                    else:
+                        self.gh.comment_pr(
+                            repo.name,
+                            pr_num,
+                            f"{BOT_PREFIX} Worker finished with failing CI checks after auto-heal attempts. Reply here or comment `/retry`.",
+                        )
+                        self.gh.edit_issue_labels(
+                            repo.name,
+                            num,
+                            add=[self.labels["blocked"]],
+                            remove=[self.labels["in_progress"]],
+                        )
+                        self._record_event("issue_blocked", repo=repo.name, issue=num, pr=pr_num, reason="ci_failure")
+                        self.notifier.send(
+                            "blocked",
+                            title=f"CI failed: {repo.short_name}#{pr_num}",
+                            message=f"Issue #{num} stopped with failing CI checks.",
+                            url=str(pr.get("url") or ""),
+                            repo=repo.name,
+                            issue=num,
+                            pr=pr_num,
+                        )
+                        in_progress_count = max(0, in_progress_count - 1)
+                        actions.append(f"ci-blocked {repo.name}#{num} (PR #{pr_num})")
                 continue
 
-            # No open PR yet — detect crashed or silently stalled workers early.
+            # Detect crashed workers (with or without an open PR) or silently stalled workers without a PR.
             is_dead = status.state == "failed"
-            if not is_dead and status.state in {"idle", "settled"} and status.updated_at:
+            if pr is None and not is_dead and status.state in {"idle", "settled"} and status.updated_at:
                 try:
                     updated_dt = parse_iso(status.updated_at)
                     if (self.now_fn() - updated_dt) >= timedelta(minutes=self.config.crash_timeout_minutes):
@@ -566,30 +850,37 @@ class Dispatcher:
                 1 for c in comments if str(c.get("body") or "").lstrip().startswith(CRASH_RETRY_MARKER)
             )
             if prior_retries == 0:
-                start_branch = self._resolve_start_for_existing(repo, issue) or repo.base_branch
-                self.driver.archive_issue_threads(repo, num)
-                self.gh.edit_issue_labels(repo.name, num, add=[self.labels["complex"]])
-                self.gh.comment_issue(
-                    repo.name,
-                    num,
-                    f"{CRASH_RETRY_MARKER}: worker stopped without opening a PR; retrying on `{self.config.worker_complex_model.model}`.",
+                start_branch = (
+                    str(pr.get("baseRefName") or repo.base_branch)
+                    if pr is not None
+                    else (self._resolve_start_for_existing(repo, issue) or repo.base_branch)
                 )
+                self.driver.archive_issue_threads(repo, num)
+                pr_note = f" (PR #{pr['number']} is open)" if pr is not None else " without opening a PR"
                 msg = (
                     f"Follow {self.factory_dir}/prompts/worker.md.\n"
                     f"REPO={repo.name} ISSUE={num} START={start_branch} FACTORY={self.factory_dir}\n"
-                    f"Previous worker stopped unexpectedly without opening a PR. Inspect any existing commits on "
+                    f"Previous worker stopped unexpectedly{pr_note}. Inspect any existing commits on "
                     f"`origin/{branch_for_issue(num)}` and finish cleanly."
                 )
-                ref = self._wake_worker(
+                ref = self._transition_and_wake(
                     repo,
                     num,
                     start_branch,
                     msg,
                     self.config.worker_complex_model,
+                    current_labels=_label_names(issue),
+                    add_labels=[self.labels["complex"]],
+                    remove_labels=[],
                     force_fresh_if_model_differs=True,
                 )
-                self.telemetry.record("auto_healed", repo=repo.name, issue=num, kind="crash_retry")
-                self.telemetry.record(
+                self.gh.comment_issue(
+                    repo.name,
+                    num,
+                    f"{CRASH_RETRY_MARKER}: worker stopped{pr_note}; retrying on `{self.config.worker_complex_model.model}`.",
+                )
+                self._record_event("auto_healed", repo=repo.name, issue=num, kind="crash_retry")
+                self._record_event(
                     "escalated",
                     repo=repo.name,
                     issue=num,
@@ -601,7 +892,7 @@ class Dispatcher:
                 self.gh.comment_issue(
                     repo.name,
                     num,
-                    f"{BOT_PREFIX} Worker stopped repeatedly without opening a PR. Reply here to resume or comment `/cancel`.",
+                    f"{BOT_PREFIX} Worker stopped repeatedly. Reply here to resume or comment `/cancel`.",
                 )
                 self.gh.edit_issue_labels(
                     repo.name,
@@ -609,7 +900,15 @@ class Dispatcher:
                     add=[self.labels["blocked"]],
                     remove=[self.labels["in_progress"]],
                 )
-                self.telemetry.record("issue_blocked", repo=repo.name, issue=num, reason="crash_limit")
+                self._record_event("issue_blocked", repo=repo.name, issue=num, reason="crash_limit")
+                self.notifier.send(
+                    "blocked",
+                    title=f"Worker crashed: {repo.short_name}#{num}",
+                    message="Worker stopped repeatedly and needs your input.",
+                    url=str(issue.get("url") or ""),
+                    repo=repo.name,
+                    issue=num,
+                )
                 in_progress_count = max(0, in_progress_count - 1)
                 actions.append(f"crash-blocked {repo.name}#{num}")
 
@@ -624,7 +923,6 @@ class Dispatcher:
                 if not open_prs:
                     continue
                 pr = self.gh.get_pr(repo.name, int(open_prs[0]["number"]))
-                pr_num = int(pr["number"])
                 pr_base = str(pr.get("baseRefName") or repo.base_branch)
 
                 # Don't auto-heal stacked child PRs until parent merges & retargets them.
@@ -633,7 +931,6 @@ class Dispatcher:
 
                 mergeable = str(pr.get("mergeable") or "UNKNOWN").upper()
                 ci_state = _check_rollup_status(pr)
-                heal_kind = ""
                 if mergeable == "CONFLICTING":
                     heal_kind = "conflict"
                 elif ci_state == "failure":
@@ -641,61 +938,10 @@ class Dispatcher:
                 else:
                     continue
 
-                pr_comments = self.gh.list_pr_issue_comments(repo.name, pr_num)
-                prior_heals = sum(
-                    1 for c in pr_comments if str(c.get("body") or "").lstrip().startswith(AUTO_HEAL_MARKER)
-                )
-                if prior_heals >= self.config.max_auto_heals:
-                    continue
-
-                attempt = prior_heals + 1
-                escalate = attempt >= 2
-                model = self.config.worker_complex_model if escalate else self._model_for_issue(issue)
-                reason_text = (
-                    f"merge conflicts against `{pr_base}`"
-                    if heal_kind == "conflict"
-                    else "failing CI checks"
-                )
-                self.gh.comment_pr(
-                    repo.name,
-                    pr_num,
-                    f"{AUTO_HEAL_MARKER} ({attempt}/{self.config.max_auto_heals}): detected {reason_text}; "
-                    f"waking worker (`{model.model}`) to fix.",
-                )
-                self.gh.edit_issue_labels(
-                    repo.name,
-                    num,
-                    add=[self.labels["in_progress"]] + ([self.labels["complex"]] if escalate else []),
-                    remove=[self.labels["pr_open"]],
-                )
-                msg = (
-                    f"Follow the Conflict & CI-Heal Mode section of {self.factory_dir}/prompts/worker.md.\n"
-                    f"REPO={repo.name} ISSUE={num} PR={pr_num} START={pr_base} FACTORY={self.factory_dir}\n"
-                    f"Auto-heal attempt {attempt}/{self.config.max_auto_heals}: {reason_text}."
-                )
-                ref = self._wake_worker(
-                    repo, num, pr_base, msg, model, force_fresh_if_model_differs=escalate
-                )
-                in_progress_count += 1
-                self.telemetry.record(
-                    "auto_healed",
-                    repo=repo.name,
-                    issue=num,
-                    pr=pr_num,
-                    kind=heal_kind,
-                    attempt=attempt,
-                    escalated=escalate,
-                )
-                if escalate:
-                    self.telemetry.record(
-                        "escalated",
-                        repo=repo.name,
-                        issue=num,
-                        pr=pr_num,
-                        model=model.model,
-                        reason=heal_kind,
-                    )
-                actions.append(f"auto-heal-{heal_kind} {repo.name}#{num} (PR #{pr_num}, {attempt}/{self.config.max_auto_heals}) -> {ref}")
+                healed = self._trigger_pr_auto_heal(repo, issue, pr, heal_kind, already_in_progress=False)
+                if healed:
+                    in_progress_count += 1
+                    actions.append(healed)
 
         return actions, in_progress_count
 
@@ -832,7 +1078,7 @@ class Dispatcher:
             )
             self.gh.comment_pr(repo.name, pr_num, note)
             react_lgtm("rocket")
-            self.telemetry.record(
+            self._record_event(
                 "pr_merged",
                 repo=repo.name,
                 issue=num,
@@ -849,8 +1095,8 @@ class Dispatcher:
         mergeable = str(pr.get("mergeable") or "UNKNOWN").upper()
         ci_state = _check_rollup_status(pr)
 
-        # Wait quietly while CI or mergeability is still computing.
-        if ci_state == "pending" or mergeable == "UNKNOWN":
+        # Wait quietly while CI or mergeability is still computing (or checks haven't registered yet).
+        if ci_state == "pending" or mergeable == "UNKNOWN" or (ci_state == "none" and self._ci_in_grace_period(pr)):
             return None
 
         block_reason = ""
@@ -898,7 +1144,7 @@ class Dispatcher:
             pr_num,
             f"{BOT_PREFIX} Auto-merged (`{self.labels['auto_merge']}`: all safety gates passed).",
         )
-        self.telemetry.record(
+        self._record_event(
             "pr_merged",
             repo=repo.name,
             issue=issue_num,
@@ -919,7 +1165,7 @@ class Dispatcher:
 
     def _has_clean_review(self, repo_name: str, issue_num: int) -> bool:
         """Only the reviewer's own recorded verdict counts, never text the worker wrote in the PR."""
-        for ev in reversed(self.telemetry.read_events()):
+        for ev in reversed(self._events()):
             if (
                 ev.get("event") == "reviewer_verdict"
                 and ev.get("repo") == repo_name
@@ -1100,10 +1346,10 @@ class Dispatcher:
                     ev.get("event") == "pr_merged"
                     and ev.get("repo") == repo.name
                     and ev.get("issue") == num
-                    for ev in self.telemetry.read_events()
+                    for ev in self._events()
                 )
                 if not already_recorded:
-                    self.telemetry.record(
+                    self._record_event(
                         "pr_merged",
                         repo=repo.name,
                         issue=num,
@@ -1185,21 +1431,24 @@ class Dispatcher:
         in_progress_count: int,
         actions: list[str],
     ) -> int:
-        self.gh.edit_issue_labels(
-            repo.name,
-            child_issue,
-            add=[self.labels["in_progress"]],
-            remove=[self.labels["pr_open"]],
-        )
         msg = (
             f"Follow the Stacked PR rebase section of {self.factory_dir}/prompts/worker.md.\n"
             f"REPO={repo.name} ISSUE={child_issue} PR={child_pr} "
             f"OLD_BASE={old_base} START={new_base} FACTORY={self.factory_dir}\n"
             f"The parent PR on `{old_base}` was {repo.merge_method}-merged into `{new_base}` "
             f"and this PR has been retargeted onto `{new_base}`. Rebase cleanly onto `origin/{new_base}`, "
-            f"verify preflight/CI, and return to `{self.labels['pr_open']}`."
+            f"verify preflight/CI, and settle when ready."
         )
-        ref = self._wake_worker(repo, child_issue, new_base, msg, self.config.worker_model)
+        ref = self._transition_and_wake(
+            repo,
+            child_issue,
+            new_base,
+            msg,
+            self.config.worker_model,
+            current_labels={self.labels["pr_open"]},
+            add_labels=[self.labels["in_progress"]],
+            remove_labels=[self.labels["pr_open"]],
+        )
         actions.append(f"rebase-woke {repo.name}#{child_issue} -> {ref}")
         return in_progress_count + 1
 
@@ -1262,8 +1511,8 @@ class Dispatcher:
                 add=[self.labels["blocked"]],
                 remove=[self.labels["in_progress"]],
             )
-            self.telemetry.record("worker_timed_out", repo=repo.name, issue=num)
-            self.telemetry.record("issue_blocked", repo=repo.name, issue=num, reason="timeout")
+            self._record_event("worker_timed_out", repo=repo.name, issue=num)
+            self._record_event("issue_blocked", repo=repo.name, issue=num, reason="timeout")
             in_progress_count = max(0, in_progress_count - 1)
             actions.append(f"timed-out {repo.name}#{num}")
 
@@ -1355,7 +1604,7 @@ class Dispatcher:
                 raise
             in_progress_count += 1
             self._mark_routed(repo.name, num, answers)
-            self.telemetry.record("issue_unblocked", repo=repo.name, issue=num)
+            self._record_event("issue_unblocked", repo=repo.name, issue=num)
             actions.append(f"unblocked {repo.name}#{num} -> {ref}")
 
         return actions, in_progress_count
@@ -1406,14 +1655,14 @@ class Dispatcher:
         body = str(c.get("body") or "").lstrip()
         if body.startswith(SLASH_HANDLED_MARKER):
             return  # The human paused it themselves.
-        created = str(c.get("created_at") or "")
+        created = str(c.get("created_at") or c.get("submitted_at") or "")
         if not created or self.now_fn() - parse_iso(created) > QUESTION_NOTIFY_WINDOW:
             return  # Old questions predate notifications; don't flood the human with them.
         key = (repo_name, question["kind"], int(c.get("id", 0)))
         if self._notified is None:
             self._notified = {
                 (str(ev.get("repo")), str(ev.get("kind")), int(ev.get("comment_id") or 0))
-                for ev in self.telemetry.read_events()
+                for ev in self._events()
                 if ev.get("event") == "question_notified"
             }
         if key in self._notified:
@@ -1430,13 +1679,13 @@ class Dispatcher:
         if not delivered and self.notifier.wants("blocked"):
             return  # Transient failure: try again next pass.
         self._notified.add(key)
-        self.telemetry.record("question_notified", repo=repo_name, issue=issue_num, kind=key[1], comment_id=key[2])
+        self._record_event("question_notified", repo=repo_name, issue=issue_num, kind=key[1], comment_id=key[2])
 
     def _open_feedback_note(self, repo_name: str, issue_num: int) -> str:
         """Links from the issue's last feedback round if that round never finished, so a resumed worker sees them."""
         last_round: dict[str, Any] | None = None
         finished = False
-        for ev in self.telemetry.read_events():
+        for ev in self._events():
             if ev.get("repo") != repo_name or ev.get("issue") != issue_num:
                 continue
             if ev.get("event") == "review_feedback_routed":
@@ -1522,7 +1771,7 @@ class Dispatcher:
                 raise
             in_progress_count += 1
             self._mark_routed(repo.name, num, unhandled)
-            self.telemetry.record(
+            self._record_event(
                 "review_feedback_routed",
                 repo=repo.name,
                 issue=num,
@@ -1720,7 +1969,7 @@ class Dispatcher:
             raise
 
         in_progress_count += 1
-        self.telemetry.record(
+        self._record_event(
             "issue_claimed",
             repo=repo.name,
             issue=num,
@@ -1774,6 +2023,41 @@ class Dispatcher:
         if self.labels["complex"] in _label_names(issue):
             return self.config.worker_complex_model
         return self.config.worker_model
+
+    def _transition_and_wake(
+        self,
+        repo: RepoConfig,
+        issue_num: int,
+        start_branch: str,
+        prompt: str,
+        model: ModelConfig,
+        current_labels: set[str],
+        add_labels: list[str],
+        remove_labels: list[str],
+        force_fresh_if_model_differs: bool = False,
+    ) -> str:
+        """Apply label edits before waking a worker and roll back the exact diff if wake fails."""
+        actual_add = [lbl for lbl in add_labels if lbl not in current_labels]
+        actual_remove = [lbl for lbl in remove_labels if lbl in current_labels]
+        if actual_add or actual_remove:
+            self.gh.edit_issue_labels(
+                repo.name, issue_num, add=actual_add or None, remove=actual_remove or None
+            )
+        try:
+            return self._wake_worker(
+                repo,
+                issue_num,
+                start_branch,
+                prompt,
+                model,
+                force_fresh_if_model_differs=force_fresh_if_model_differs,
+            )
+        except Exception:
+            if actual_add or actual_remove:
+                self.gh.edit_issue_labels(
+                    repo.name, issue_num, add=actual_remove or None, remove=actual_add or None
+                )
+            raise
 
     def _wake_worker(
         self,

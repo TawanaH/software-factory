@@ -117,18 +117,26 @@ def run_doctor(home: Path | None = None) -> list[CheckItem]:
     # 7. OS scheduler & dashboard service status (warn-only)
     system = platform.system().lower()
     if system == "linux":
-        res = subprocess.run(
-            ["systemctl", "--user", "is-active", "software-factory-watch.timer"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        active = res.returncode == 0
+        active = False
+        active_unit = "software-factory-watch.service"
+        for unit in ("software-factory-watch.service", "software-factory-watch.timer"):
+            res = subprocess.run(
+                ["systemctl", "--user", "is-active", unit],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0:
+                active = True
+                active_unit = unit
+                break
         checks.append(
             CheckItem(
                 "scheduler",
                 active,
-                "systemd timer active" if active else "timer not active (run `factory install-schedule`)",
+                f"systemd {active_unit} active"
+                if active
+                else "watcher service not active (run `factory install-schedule`)",
                 warn_only=True,
             )
         )
