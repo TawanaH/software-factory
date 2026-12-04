@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,8 @@ class T3Driver(BaseDriver):
     ) -> None:
         super().__init__(config, state_dir=state_dir)
         self.t3_bin = t3_bin
+        self._avail_ok_until: float = 0.0
+        self._avail_msg: str = ""
 
     def _run(
         self,
@@ -53,6 +56,8 @@ class T3Driver(BaseDriver):
             text=True,
             check=False,
         )
+        if res.returncode != 0:
+            self._avail_ok_until = 0.0
         if check and res.returncode != 0:
             raise DriverError(
                 f"t3 {' '.join(args[:3])} failed ({res.returncode}): {res.stderr.strip() or res.stdout.strip()}"
@@ -67,18 +72,26 @@ class T3Driver(BaseDriver):
         raise DriverError(f"Repo {repo.name} needs either t3_project or local_clone")
 
     def is_available(self) -> tuple[bool, str]:
+        if time.monotonic() < self._avail_ok_until:
+            return True, self._avail_msg
         if not shutil.which(self.t3_bin):
             return False, f"'{self.t3_bin}' binary not found in PATH"
         probe_project = str(self.config.driver_options.get("t3_probe_project") or factory_root())
         res = self._run(["thread", "list", "--project", probe_project, "--json"], check=False)
         if res.returncode == 0:
-            return True, "T3 Code server reachable"
+            self._avail_ok_until = time.monotonic() + 60.0
+            self._avail_msg = "T3 Code server reachable"
+            return True, self._avail_msg
         status_res = self._run(["status"], check=False)
         stderr = (res.stderr or res.stdout).strip()
         if "not found" in stderr.lower() and "project" in stderr.lower():
-            return True, "T3 Code server reachable (probe project not registered yet)"
+            self._avail_ok_until = time.monotonic() + 60.0
+            self._avail_msg = "T3 Code server reachable (probe project not registered yet)"
+            return True, self._avail_msg
         if status_res.returncode == 0 and "running" in status_res.stdout.lower():
-            return True, "T3 Code service running"
+            self._avail_ok_until = time.monotonic() + 60.0
+            self._avail_msg = "T3 Code service running"
+            return True, self._avail_msg
         return False, stderr or "T3 Code server is not running"
 
     def _list_raw_threads(self, repo: RepoConfig) -> list[dict[str, Any]]:
