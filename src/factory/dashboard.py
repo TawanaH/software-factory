@@ -91,6 +91,7 @@ def collect_live_state(
     t3_db_path: str | Path | None = None,
     t3_logs_dir: str | Path | None = None,
     use_watch_cache: bool = True,
+    cached_merged: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Build a complete, JSON-serializable snapshot of all watched repos, workers, and metrics."""
     labels = config.labels
@@ -270,24 +271,27 @@ def collect_live_state(
                     elif labels["queue"] in lbl_set:
                         queued.append(item)
 
-                # Recent merged factory PRs for the Done lane.
-                for p in gh.list_prs(repo.name, state="merged", limit=20):
-                    head = str(p.get("headRefName") or "")
-                    if not head.startswith("factory/"):
-                        continue
-                    merged.append(
-                        {
-                            "repo": repo.name,
-                            "number": p.get("number"),
-                            "issue": _extract_issue_num(head),
-                            "title": p.get("title") or f"PR #{p.get('number')}",
-                            "url": p.get("url") or f"https://github.com/{repo.name}/pull/{p.get('number')}",
-                            "base": p.get("baseRefName") or repo.base_branch,
-                            "merged_at": p.get("mergedAt") or p.get("updatedAt") or "",
-                        }
-                    )
-                    if len(merged) >= 5:
-                        break
+                # Recent merged factory PRs for the Done lane (reused from cache between dispatches).
+                if cached_merged is not None and repo.name in cached_merged:
+                    merged = [dict(m) for m in cached_merged[repo.name]]
+                else:
+                    for p in gh.list_prs(repo.name, state="merged", limit=20):
+                        head = str(p.get("headRefName") or "")
+                        if not head.startswith("factory/"):
+                            continue
+                        merged.append(
+                            {
+                                "repo": repo.name,
+                                "number": p.get("number"),
+                                "issue": _extract_issue_num(head),
+                                "title": p.get("title") or f"PR #{p.get('number')}",
+                                "url": p.get("url") or f"https://github.com/{repo.name}/pull/{p.get('number')}",
+                                "base": p.get("baseRefName") or repo.base_branch,
+                                "merged_at": p.get("mergedAt") or p.get("updatedAt") or "",
+                            }
+                        )
+                        if len(merged) >= 5:
+                            break
             except Exception as exc:  # noqa: BLE001
                 repo_error = str(exc)
 
@@ -510,9 +514,12 @@ class _StateCache:
         self._cached: dict[str, Any] | None = None
         self._fetched_at: float = 0.0
         self._watch_cache_mtime: float = 0.0
+        self._merged_by_repo: dict[str, list[dict[str, Any]]] = {}
+        self._merged_fetched_at: float = 0.0
+        self._dispatch_mtime: float = 0.0
 
-    def _current_watch_mtime(self) -> float:
-        p = (self.state_dir or state_home()) / WATCH_CACHE_FILE
+    def _file_mtime(self, name: str) -> float:
+        p = (self.state_dir or state_home()) / name
         try:
             return p.stat().st_mtime
         except OSError:
@@ -521,11 +528,20 @@ class _StateCache:
     def get(self, force: bool = False) -> dict[str, Any]:
         with self._lock:
             now = time.monotonic()
-            watch_mtime = self._current_watch_mtime()
+            watch_mtime = self._file_mtime(WATCH_CACHE_FILE)
             watch_advanced = watch_mtime > self._watch_cache_mtime
             min_interval = 2.0 if force else float(self.ttl_seconds)
             if self._cached is not None and not watch_advanced and (now - self._fetched_at) < min_interval:
                 return self._cached
+
+            dispatch_mtime = self._file_mtime("last_dispatch_ts")
+            merged_stale = (
+                force
+                or not self._merged_by_repo
+                or dispatch_mtime > self._dispatch_mtime
+                or (now - self._merged_fetched_at) >= 60.0
+            )
+            merged_arg = None if merged_stale else self._merged_by_repo
 
             config = load_factory_config()
             repos = load_repo_configs()
@@ -541,7 +557,14 @@ class _StateCache:
                 days=self.days,
                 live=True,
                 use_watch_cache=not force,
+                cached_merged=merged_arg,
             )
+            if merged_stale:
+                self._merged_by_repo = {
+                    r["name"]: list(r.get("merged") or []) for r in state.get("repos") or []
+                }
+                self._merged_fetched_at = time.monotonic()
+                self._dispatch_mtime = dispatch_mtime
             self._cached = state
             self._fetched_at = time.monotonic()
             self._watch_cache_mtime = watch_mtime
@@ -1525,8 +1548,7 @@ async function fetchLive(force = false) {
     if (data && data.error) throw new Error(data.error);
     pulse.classList.remove("err", "idle");
     render(data);
-    const busy = data.totals && (data.totals.in_progress > 0 || data.totals.queued > 0 || data.totals.blocked > 0 || data.totals.pr_open > 0);
-    countdown = busy ? POLL_SECONDS : Math.max(POLL_SECONDS * 3, 20);
+    countdown = POLL_SECONDS;
     cycleLen = countdown;
     setPill(`Live · ${countdown}s`, 1);
   } catch (e) {

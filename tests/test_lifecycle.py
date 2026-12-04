@@ -604,8 +604,12 @@ class TestLifecycleEndToEnd(unittest.TestCase):
             cached["updated_at"] = datetime.now(timezone.utc).timestamp()
             (Path(tmp) / "watch_cache.json").write_text(json.dumps(cached), encoding="utf-8")
             snaps_before = gh.call_counts.get("watch_snapshot", 0)
-            dash_state = collect_live_state(cfg, repos, gh, drv, tel, live=True)
+            merged_before = gh.call_counts.get("list_prs", 0)
+            dash_state = collect_live_state(
+                cfg, repos, gh, drv, tel, live=True, cached_merged={"acme/app": []}
+            )
             self.assertEqual(gh.call_counts.get("watch_snapshot", 0), snaps_before)
+            self.assertEqual(gh.call_counts.get("list_prs", 0), merged_before)
             self.assertEqual(dash_state["totals"]["in_progress"], 1)
 
             # 2. Worker pushes commits while still running -> watcher stays quiet after settling the post-claim state.
