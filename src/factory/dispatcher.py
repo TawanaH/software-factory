@@ -661,9 +661,9 @@ class Dispatcher:
         else:
             self.gh.comment_issue(repo_name, issue_num, body)
 
-    def _ci_in_grace_period(self, pr: dict[str, Any]) -> bool:
-        """True when a PR's latest commit is too fresh to assume `ci_state == 'none'` means no CI."""
-        if self.config.ci_grace_seconds <= 0:
+    def _ci_in_grace_period(self, repo: RepoConfig, pr: dict[str, Any]) -> bool:
+        """True when a repo has CI and the PR's latest commit is too fresh to treat `none` as no CI."""
+        if self.config.ci_grace_seconds <= 0 or not repo.has_ci_workflows():
             return False
         _, latest_commit_dt = _latest_commit_info(pr)
         if latest_commit_dt is None:
@@ -763,7 +763,7 @@ class Dispatcher:
             if pr is not None and status.state in {"settled", "idle"}:
                 pr_num = int(pr["number"])
                 ci_state = _check_rollup_status(pr)
-                if ci_state == "success" or (ci_state == "none" and not self._ci_in_grace_period(pr)):
+                if ci_state == "success" or (ci_state == "none" and not self._ci_in_grace_period(repo, pr)):
                     issue_labels = _label_names(issue)
                     self.gh.edit_issue_labels(
                         repo.name,
@@ -1096,7 +1096,7 @@ class Dispatcher:
         ci_state = _check_rollup_status(pr)
 
         # Wait quietly while CI or mergeability is still computing (or checks haven't registered yet).
-        if ci_state == "pending" or mergeable == "UNKNOWN" or (ci_state == "none" and self._ci_in_grace_period(pr)):
+        if ci_state == "pending" or mergeable == "UNKNOWN" or (ci_state == "none" and self._ci_in_grace_period(repo, pr)):
             return None
 
         block_reason = ""

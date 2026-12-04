@@ -52,6 +52,7 @@ _WATCH_REPO_FIELDS = """
           nodes {
             commit {
               oid
+              committedDate
               statusCheckRollup { state }
             }
           }
