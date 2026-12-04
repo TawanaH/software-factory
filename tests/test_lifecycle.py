@@ -384,7 +384,9 @@ class StatefulFakeGitHub:
                 if comments
                 else []
             )
-            last_sha = pr["commits"][-1]["oid"] if pr["commits"] else ""
+            last_commit = pr["commits"][-1] if pr["commits"] else {}
+            last_sha = last_commit.get("oid", "")
+            last_committed = last_commit.get("committedDate", "")
             rollup_state = self._rollup_summary_state(pr)
             pr_nodes.append(
                 {
@@ -402,6 +404,7 @@ class StatefulFakeGitHub:
                             {
                                 "commit": {
                                     "oid": last_sha,
+                                    "committedDate": last_committed,
                                     "statusCheckRollup": {"state": rollup_state} if rollup_state else None,
                                 }
                             }
@@ -777,13 +780,34 @@ class TestLifecycleEndToEnd(unittest.TestCase):
             self.assertEqual(gh.issue_labels("acme/app", 5), {"factory:in-progress", "factory:auto-merge"})
             self.assertEqual(gh.prs[("acme/app", 50)]["state"], "OPEN")
 
-            # After grace period elapses, forced/periodic check transitions and auto-merges without duplicate pr_ready.
+            # After grace period elapses, watcher wakes AUTOMATICALLY (no force=True!) and auto-merges without duplicate pr_ready.
             clock.advance(70)
-            watcher.run(force=True)
+            res = watcher.run()
+            self.assertTrue(res.dispatched)
             self.assertEqual(gh.prs[("acme/app", 50)]["state"], "MERGED")
             events = [n["event"] for n in notifier.sent]
             self.assertIn("auto_merged", events)
             self.assertNotIn("pr_ready", events)
+
+    def test_repo_without_ci_workflows_transitions_immediately_without_grace_wait(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            clone = Path(tmp) / "no-ci-repo"
+            clone.mkdir()
+            cfg = FactoryConfig(ci_grace_seconds=60)
+            _, repos, gh, drv, tel, _, _, watcher, clock = self._harness(tmp, config=cfg)
+            repos[0].local_clone = clone
+            gh.add_issue("acme/app", 7, labels=["factory", "factory:auto-merge"])
+            watcher.run()  # claim
+
+            # Even 5s after commit, repo has no .github/workflows so it transitions & auto-merges immediately!
+            clock.advance(5)
+            gh.open_pr("acme/app", 70, 7, sha="s7", ci_state="NONE")
+            tel.record("reviewer_verdict", repo="acme/app", issue=7, verdict="skipped")
+            clock.advance(5)
+            drv.set_worker_state("acme/app", 7, "settled")
+            res = watcher.run()
+            self.assertTrue(res.dispatched)
+            self.assertEqual(gh.prs[("acme/app", 70)]["state"], "MERGED")
 
     def test_pr_review_question_notifies_and_answer_resumes_once(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

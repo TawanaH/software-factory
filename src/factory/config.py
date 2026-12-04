@@ -191,7 +191,7 @@ class FactoryConfig:
     stuck_timeout_hours: float = 4.0
     crash_timeout_minutes: float = 15.0
     lgtm_ci_wait_hours: float = 1.0
-    ci_grace_seconds: int = 60
+    ci_grace_seconds: int = 30
     max_watch_retries: int = 3
     max_auto_heals: int = 2
     worker_model: ModelConfig = field(
@@ -234,7 +234,7 @@ class FactoryConfig:
             stuck_timeout_hours=float(data.get("stuck_timeout_hours", 4.0)),
             crash_timeout_minutes=float(data.get("crash_timeout_minutes", 15.0)),
             lgtm_ci_wait_hours=float(data.get("lgtm_ci_wait_hours", 1.0)),
-            ci_grace_seconds=max(0, int(data.get("ci_grace_seconds", 60))),
+            ci_grace_seconds=max(0, int(data.get("ci_grace_seconds", 30))),
             max_watch_retries=int(data.get("max_watch_retries", 3)),
             max_auto_heals=int(data.get("max_auto_heals", 2)),
             worker_model=ModelConfig.from_dict(models.get("worker")),
@@ -334,6 +334,15 @@ class RepoConfig:
     @property
     def short_name(self) -> str:
         return self.name.split("/", 1)[-1]
+
+    def has_ci_workflows(self) -> bool:
+        """True unless a local clone exists and clearly has no `.github/workflows` files."""
+        if not self.local_clone or not self.local_clone.exists():
+            return True
+        wf_dir = self.local_clone / ".github" / "workflows"
+        if not wf_dir.is_dir():
+            return False
+        return any(wf_dir.glob("*.yml")) or any(wf_dir.glob("*.yaml"))
 
 
 def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:

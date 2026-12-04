@@ -24,7 +24,7 @@ from typing import Any, Callable
 from .config import FactoryConfig, RepoConfig, state_home
 from .dispatcher import worker_title
 from .drivers import BaseDriver, WorkerStatus
-from .github import GitHubClient, is_bot_comment
+from .github import GitHubClient, is_bot_comment, parse_iso
 
 SWEEP_INTERVAL_SECONDS = 15 * 60
 WATCH_CACHE_FILE = "watch_cache.json"
@@ -55,6 +55,9 @@ def compute_repo_digest_payload(
     snapshot: dict[str, Any],
     labels: dict[str, str],
     finished: set[int] | dict[int, tuple[str, str]] | None = None,
+    now_ts: float | None = None,
+    ci_grace_seconds: int = 0,
+    has_ci: bool = True,
 ) -> tuple[list[Any], list[Any], bool]:
     """Normalize a repo's GraphQL snapshot into a stable structure for hashing.
 
@@ -121,6 +124,19 @@ def compute_repo_digest_payload(
         if issue_num is not None and issue_num in busy_issues:
             human_cid = _latest_human_comment_id(pr)
             pr_entry: list[Any] = [pr.get("number"), base, rollup if issue_num in finished_map else None]
+            if (
+                issue_num in finished_map
+                and rollup is None
+                and has_ci
+                and ci_grace_seconds > 0
+                and now_ts is not None
+                and commit.get("committedDate")
+            ):
+                try:
+                    committed_ts = parse_iso(str(commit["committedDate"])).timestamp()
+                    pr_entry.append((now_ts - committed_ts) >= ci_grace_seconds)
+                except ValueError:
+                    pass
             if human_cid is not None:
                 pr_entry.append(human_cid)
             prs_payload.append(pr_entry)
@@ -274,6 +290,7 @@ class Watcher:
         has_time_sensitive = False
         has_active = False
         workers_by_repo: dict[str, list[WorkerStatus]] = {}
+        now = self.now_fn()
         for repo in self.repos:
             snap = snapshots.get(repo.name) or {}
             busy = _labelled_issue_numbers(snap, self.config.labels["in_progress"])
@@ -286,7 +303,14 @@ class Watcher:
             else:
                 workers_by_repo[repo.name] = []
                 finished = {}
-            issues_p, prs_p, ts_flag = compute_repo_digest_payload(snap, self.config.labels, finished)
+            issues_p, prs_p, ts_flag = compute_repo_digest_payload(
+                snap,
+                self.config.labels,
+                finished,
+                now_ts=now,
+                ci_grace_seconds=self.config.ci_grace_seconds,
+                has_ci=repo.has_ci_workflows(),
+            )
             all_payloads.append([repo.name, issues_p, prs_p])
             has_time_sensitive = has_time_sensitive or ts_flag
             if issues_p or prs_p:
@@ -305,7 +329,6 @@ class Watcher:
         failed_fp = failed_fp_file.read_text(encoding="utf-8").strip() if failed_fp_file.exists() else ""
         retries = int(retries_file.read_text(encoding="utf-8").strip()) if retries_file.exists() else 0
         last_ts = float(last_sweep_file.read_text(encoding="utf-8").strip()) if last_sweep_file.exists() else 0.0
-        now = self.now_fn()
 
         # New GitHub state resets any previous failure backoff.
         if failed_fp and fingerprint != failed_fp:
